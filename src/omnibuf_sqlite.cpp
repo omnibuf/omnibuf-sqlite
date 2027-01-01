@@ -279,7 +279,7 @@ enum class GetKind : uint8_t {
 };
 
 template <GetKind Kind>
-OMNIBUF_ALWAYS_INLINE void emit_fast_leaf_value(sqlite3_context* ctx,
+OMNIBUF_ALWAYS_INLINE inline void emit_fast_leaf_value(sqlite3_context* ctx,
                                                 const FastLeafResult& res) noexcept {
   const uint8_t wt = res.wire_type();
   const size_t len = res.len();
@@ -788,7 +788,7 @@ OMNIBUF_NOINLINE void dispatch_variadic_getter(sqlite3_context* ctx,
 }
 
 template <GetKind Kind>
-OMNIBUF_ALWAYS_INLINE void dispatch_fast_getter(sqlite3_context* ctx,
+OMNIBUF_ALWAYS_INLINE inline void dispatch_fast_getter(sqlite3_context* ctx,
                                                 int argc,
                                                 sqlite3_value** argv,
                                                 const char* fn_name) noexcept {
