@@ -71,17 +71,17 @@ else()
 endif()
 
 # Loadable SQLite extension module (zero libsqlite3 runtime dependency via SQLITE_EXTENSION_INIT1/2)
-add_library(omnibuf MODULE src/omnibuf_sqlite.cpp)
-target_link_libraries(omnibuf PRIVATE omnibuf_headers)
-target_include_directories(omnibuf SYSTEM PRIVATE "${_sqlite3_inc}")
-target_compile_features(omnibuf PRIVATE cxx_std_20)
-target_compile_options(omnibuf PRIVATE ${OMNIBUF_SQLITE_WARN_FLAGS})
+add_library(omnibuf_sqlite MODULE src/omnibuf_sqlite.cpp)
+target_link_libraries(omnibuf_sqlite PRIVATE omnibuf_headers)
+target_include_directories(omnibuf_sqlite SYSTEM PRIVATE "${_sqlite3_inc}")
+target_compile_features(omnibuf_sqlite PRIVATE cxx_std_20)
+target_compile_options(omnibuf_sqlite PRIVATE ${OMNIBUF_SQLITE_WARN_FLAGS})
 if(NOT MSVC)
-  target_compile_options(omnibuf PRIVATE -fvisibility=hidden)
+  target_compile_options(omnibuf_sqlite PRIVATE -fvisibility=hidden)
 endif()
 
 set_target_properties(
-  omnibuf
+  omnibuf_sqlite
   PROPERTIES
     PREFIX ""
     OUTPUT_NAME "omnibuf"
@@ -90,7 +90,7 @@ set_target_properties(
     CXX_EXTENSIONS OFF
 )
 if(APPLE)
-  set_target_properties(omnibuf PROPERTIES SUFFIX ".dylib")
+  set_target_properties(omnibuf_sqlite PROPERTIES SUFFIX ".dylib")
 endif()
 
 if(OMNIBUF_SQLITE_BUILD_TESTS)
