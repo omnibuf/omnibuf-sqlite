@@ -95,7 +95,8 @@ jobs:
         shell: bash
         run: ./tests/sql_e2e_test.sh build
 
-      - name: Package archive
+      - name: Package archive (POSIX)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME:-dev}"
@@ -104,15 +105,22 @@ jobs:
           LIB_PATH=$(find build -name "${{ matrix.lib_name }}" | head -n 1)
           cp "$LIB_PATH" "$STAGE/${{ matrix.lib_name }}"
           cp LICENSE README.md "$STAGE/"
-          if [[ "${{ matrix.ext }}" == "zip" ]]; then
-            python3 -c '
-          import os, shutil
-          shutil.make_archive("dist/omnibuf-sqlite-${{ matrix.os_label }}", "zip", "dist", os.path.basename("'"$STAGE"'"))
-          '
-          else
-            tar -C dist -czf "dist/omnibuf-sqlite-${{ matrix.os_label }}.tar.gz" "$(basename "$STAGE")"
-          fi
+          tar -C dist -czf "dist/omnibuf-sqlite-${{ matrix.os_label }}.tar.gz" "$(basename "$STAGE")"
           rm -rf "$STAGE"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $stageName = "omnibuf-sqlite-$version-${{ matrix.os_label }}"
+          $stage = "dist/$stageName"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $lib = Get-ChildItem -Path build -Recurse -Filter "${{ matrix.lib_name }}" | Select-Object -First 1
+          Copy-Item $lib.FullName "$stage/${{ matrix.lib_name }}"
+          Copy-Item LICENSE, README.md $stage
+          Compress-Archive -Path $stage -DestinationPath "dist/omnibuf-sqlite-${{ matrix.os_label }}.zip" -Force
+          Remove-Item -Recurse -Force $stage
 
       - uses: actions/upload-artifact@v7
         with:

@@ -1,0 +1,42 @@
+{
+  "owner": "omnibuf",
+  "name": "omnibuf-sqlite",
+  "version": "0.1.0",
+  "homepage": "https://omnibuf.com/tooling/databases",
+  "repository": "https://github.com/omnibuf/omnibuf-sqlite",
+  "authors": ["OmniBuf Contributors"],
+  "license": "Apache-2.0",
+  "description": "Zero-dependency loadable SQLite extension for querying, indexing, and splicing OmniBuf v1 binary columns",
+  "keywords": ["omnibuf", "binary", "serialization", "protobuf", "json"],
+  "symbols": [
+    "omnibuf_valid",
+    "omnibuf_to_json",
+    "omnibuf_from_json",
+    "omnibuf_schema",
+    "omnibuf_get_uint",
+    "omnibuf_get_int",
+    "omnibuf_get_float",
+    "omnibuf_get_text",
+    "omnibuf_get_bytes",
+    "omnibuf_get_bool",
+    "omnibuf_get_submsg",
+    "omnibuf_wire_type",
+    "omnibuf_splice_uint",
+    "omnibuf_splice_int",
+    "omnibuf_splice_float",
+    "omnibuf_splice_text",
+    "omnibuf_splice_bytes",
+    "omnibuf_splice_bool",
+    "omnibuf_splice_clear",
+    "omnibuf_each"
+  ],
+  "assets": {
+    "path": "https://github.com/omnibuf/omnibuf-sqlite/releases/download/v{version}",
+    "files": {
+      "darwin-arm64": "omnibuf-sqlite-darwin-arm64.tar.gz",
+      "linux-amd64": "omnibuf-sqlite-linux-amd64.tar.gz",
+      "linux-arm64": "omnibuf-sqlite-linux-arm64.tar.gz",
+      "windows-amd64": "omnibuf-sqlite-windows-amd64.zip"
+    }
+  }
+}
