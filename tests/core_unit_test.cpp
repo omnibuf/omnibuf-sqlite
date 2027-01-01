@@ -453,6 +453,203 @@ void test_fast_walker_and_field0_cache() {
   }
 }
 
+void test_external_schema_split_strip_attach_and_getters() {
+  // 1. Canonical extract / strip / attach round-trip
+  const std::string json =
+      R"({"asn":64512,"rssi":-62,"active":true,"score":98.5,"raw":"base64:AQID","location":{"region":"eu-central","city":"FRA"}})";
+  auto full = encode_json_to_omnibuf(json, true);
+  CHECK(full.ok());
+
+  auto schema = extract_schema_bytes(full.value());
+  CHECK(schema.ok() && schema.value().has_value());
+  CHECK(!schema.value()->empty() && (*schema.value())[0] == 0x19u);
+
+  auto stripped_v = strip_schema_view(full.value());
+  CHECK(stripped_v.ok() && !stripped_v.value().use_owned);  // single leading F0 fast path!
+  const auto stripped = std::vector<uint8_t>(stripped_v.value().span().begin(),
+                                             stripped_v.value().span().end());
+  CHECK(stripped.size() < full.value().size());
+  CHECK(!extract_schema_bytes(stripped).value().has_value());
+
+  // Stripping already-compact packet returns unchanged (fast path, no copy)
+  auto stripped2 = strip_schema_view(stripped);
+  CHECK(stripped2.ok() && !stripped2.value().use_owned);
+  CHECK(stripped2.value().span().size() == stripped.size());
+
+  // Round-trip attach restores exact original bytes
+  auto attached = attach_schema_bytes(stripped, *schema.value());
+  CHECK(attached.ok() && attached.value() == full.value());
+
+  // Empty schema in attach validates framing and returns payload unchanged
+  auto attached_empty = attach_schema_bytes(full.value(), {});
+  CHECK(attached_empty.ok() && attached_empty.value() == full.value());
+
+  // Attach onto payload that already has Field #0 replaces old Field #0
+  omnibuf::SchemaMeta alt_meta;
+  alt_meta.fields[1] = "peer_asn";
+  auto alt_schema = omnibuf::encode_field0_schema_meta(alt_meta);
+  auto replaced = attach_schema_bytes(full.value(), alt_schema);
+  CHECK(replaced.ok());
+  auto replaced_ext = extract_schema_bytes(replaced.value());
+  CHECK(replaced_ext.ok() && replaced_ext.value().has_value() && *replaced_ext.value() == alt_schema);
+  auto replaced_asn = get_uint_path(replaced.value(), parse_path("peer_asn"));
+  CHECK(replaced_asn.ok() && replaced_asn.value().has_value() && *replaced_asn.value() == 64512);
+
+  // 2. Non-leading & multiple Field #0 blocks: extract concatenates, strip removes all
+  {
+    omnibuf::SchemaMeta m1;
+    m1.fields[1] = "first";
+    omnibuf::SchemaMeta m2;
+    m2.fields[2] = "second";
+    std::vector<uint8_t> pkt;
+    omnibuf::append_tag(pkt, 1, omnibuf::WireString);
+    omnibuf::append_varint(pkt, 3);
+    pkt.insert(pkt.end(), {'o', 'n', 'e'});
+    omnibuf::append_field0_schema_meta(pkt, m1);
+    omnibuf::append_tag(pkt, 2, omnibuf::WireUint);
+    omnibuf::append_varint(pkt, 42);
+    omnibuf::append_field0_schema_meta(pkt, m2);
+
+    auto ext_multi = extract_schema_bytes(pkt);
+    CHECK(ext_multi.ok() && ext_multi.value().has_value());
+    auto strip_multi = strip_schema_bytes(pkt);
+    CHECK(strip_multi.ok());
+    CHECK(!extract_schema_bytes(strip_multi.value()).value().has_value());
+    CHECK(*get_text_path(strip_multi.value(), parse_path("first"), *ext_multi.value()).value() ==
+          "one");
+    CHECK(*get_uint_path(strip_multi.value(), parse_path("second"), *ext_multi.value()).value() ==
+          42);
+
+    // CachedPath::lookup_ext_schema handles multi-block external schema too
+    CachedPath cp;
+    CHECK(append_path_string("second", cp.steps).ok());
+    cp.finalize(2);
+    auto lu = cp.lookup_ext_schema(ext_multi.value()->data(), ext_multi.value()->size());
+    CHECK(!lu.corrupt && lu.hit_resolved && lu.ids[0] == 2);
+  }
+
+  // 3. All typed getters + decode_blind_json_with_schema over compact payload
+  const auto& ext_s = *schema.value();
+  CHECK(*get_uint_path(stripped, parse_path("asn"), ext_s).value() == 64512);
+  CHECK(*get_int_path(stripped, parse_path("rssi"), ext_s).value() == -62);
+  CHECK(*get_bool_path(stripped, parse_path("active"), ext_s).value() == true);
+  CHECK(std::fabs(*get_float_path(stripped, parse_path("score"), ext_s).value() - 98.5) < 1e-12);
+  CHECK(get_bytes_path(stripped, parse_path("raw"), ext_s).value()->size() == 3);
+  CHECK(*get_text_path(stripped, parse_path("location.city"), ext_s).value() == "FRA");
+  CHECK(std::string(*get_wire_type_path(stripped, parse_path("location.city"), ext_s).value()) ==
+        "string");
+  auto sub_loc = get_submsg_path(stripped, parse_path("location"), ext_s);
+  CHECK(sub_loc.ok() && sub_loc.value().has_value());
+
+  auto blind_full = omnibuf::decode_blind_json(full.value());
+  auto blind_split = decode_blind_json_with_schema(stripped, ext_s);
+  CHECK(blind_full.ok() && blind_split.ok() && blind_full.value() == blind_split.value());
+
+  // 4. Inline Field #0 overrides external schema in both getters and blind JSON
+  {
+    omnibuf::SchemaMeta ext_m;
+    ext_m.fields[1] = "city";
+    ext_m.fields[2] = "region";
+    auto ext_bytes = omnibuf::encode_field0_schema_meta(ext_m);
+
+    omnibuf::SchemaMeta inline_m;
+    inline_m.fields[1] = "legacy_city";
+    inline_m.fields[3] = "city";
+    auto pkt = omnibuf::encode_field0_schema_meta(inline_m);
+    omnibuf::append_tag(pkt, 1, omnibuf::WireString);
+    omnibuf::append_varint(pkt, 3);
+    pkt.insert(pkt.end(), {'O', 'L', 'D'});
+    omnibuf::append_tag(pkt, 2, omnibuf::WireString);
+    omnibuf::append_varint(pkt, 2);
+    pkt.insert(pkt.end(), {'e', 'u'});
+    omnibuf::append_tag(pkt, 3, omnibuf::WireString);
+    omnibuf::append_varint(pkt, 3);
+    pkt.insert(pkt.end(), {'N', 'E', 'W'});
+
+    // Fast walker with RejectField0=true must signal NeedSlowPath when inline Field #0 exists
+    CachedPath cp;
+    CHECK(append_path_string("city", cp.steps).ok());
+    cp.finalize(2);
+    auto lu = cp.lookup_ext_schema(ext_bytes.data(), ext_bytes.size());
+    CHECK(!lu.corrupt && lu.hit_resolved && lu.ids[0] == 1);
+    auto fast_r =
+        fast::fast_locate_numeric_leaf<true>(pkt.data(), pkt.size(), 0, lu.ids, cp.depth);
+    CHECK(fast_r.status() == FastLocateStatus::NeedSlowPath);
+
+    // Slow path merges inline Field #0 on top of external schema
+    CHECK(*get_text_path(pkt, parse_path("city"), ext_bytes).value() == "NEW");
+    CHECK(*get_text_path(pkt, parse_path("legacy_city"), ext_bytes).value() == "OLD");
+    CHECK(*get_text_path(pkt, parse_path("region"), ext_bytes).value() == "eu");
+
+    auto j = decode_blind_json_with_schema(pkt, ext_bytes);
+    CHECK(j.ok());
+    CHECK(j.value() == R"({"city":"NEW","legacy_city":"OLD","region":"eu"})");
+  }
+
+  // 5. Rotating 5 distinct external schemas in CachedPath::lookup_ext_schema (exceeds 4 MRU slots)
+  {
+    CachedPath cp;
+    CHECK(append_path_string("location.city", cp.steps).ok());
+    cp.finalize(2);
+    std::vector<std::vector<uint8_t>> schemas;
+    std::vector<std::vector<uint8_t>> bodies;
+    const std::array<std::string, 5> cities{"FRA", "IAD", "SJC", "NRT", "SIN"};
+    for (size_t k = 0; k < 5; ++k) {
+      omnibuf::SchemaMeta m;
+      const uint32_t lf = static_cast<uint32_t>(k + 2);
+      const uint32_t cf = static_cast<uint32_t>(k + 1);
+      m.fields[lf] = "location";
+      auto cm = std::make_shared<omnibuf::SchemaMeta>();
+      cm->fields[cf] = "city";
+      m.children[lf] = cm;
+      schemas.push_back(omnibuf::encode_field0_schema_meta(m));
+      omnibuf::Encoder enc;
+      enc.begin_submsg(lf);
+      enc.write_string(cf, cities[k]);
+      enc.end_submsg();
+      bodies.push_back(std::move(enc).finish());
+    }
+    for (int round = 0; round < 3; ++round) {
+      for (size_t k = 0; k < 5; ++k) {
+        auto lu = cp.lookup_ext_schema(schemas[k].data(), schemas[k].size());
+        CHECK(!lu.corrupt && lu.hit_resolved);
+        auto r = fast::fast_locate_numeric_leaf<true>(
+            bodies[k].data(), bodies[k].size(), 0, lu.ids, cp.depth);
+        CHECK(r.status() == FastLocateStatus::Found && r.wire_type() == omnibuf::WireString);
+        CHECK(std::string_view(reinterpret_cast<const char*>(r.ptr), r.len()) == cities[k]);
+      }
+    }
+  }
+
+  // 6. Corrupt / non-Field-#0 external schema rejection
+  {
+    // Regular payload (field #1) is NOT a valid external schema
+    CHECK(!validate_external_schema_blob(stripped).ok());
+    CHECK(!attach_schema_bytes(stripped, stripped).ok());
+    CHECK(!decode_blind_json_with_schema(stripped, stripped).ok());
+    CHECK(!get_text_path(stripped, parse_path("location.city"), stripped).ok());
+    CHECK(!get_uint_path(stripped, parse_path("1"), stripped).ok());
+
+    // Bad Field #0 wire type (WireUint instead of WireSubMsg)
+    const std::vector<uint8_t> bad_wt{0x01, 0x03};
+    CHECK(!validate_external_schema_blob(bad_wt).ok());
+    CHECK(!attach_schema_bytes(stripped, bad_wt).ok());
+
+    // Truncated Field #0 block
+    const std::vector<uint8_t> trunc_f0{0x19, 0x15, 0x35};
+    CHECK(!validate_external_schema_blob(trunc_f0).ok());
+
+    // Numeric CachedPath also rejects corrupt external schema
+    CachedPath cp_num;
+    CHECK(append_path_string("1", cp_num.steps).ok());
+    cp_num.finalize(2);
+    CHECK(cp_num.all_numeric);
+    CHECK(cp_num.lookup_ext_schema(stripped.data(), stripped.size()).corrupt);
+    CHECK(cp_num.lookup_ext_schema(bad_wt.data(), bad_wt.size()).corrupt);
+    CHECK(!cp_num.lookup_ext_schema(ext_s.data(), ext_s.size()).corrupt);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -462,6 +659,7 @@ int main() {
   test_each_messages_arrays_maps();
   test_hostile_and_corrupt_packets();
   test_fast_walker_and_field0_cache();
+  test_external_schema_split_strip_attach_and_getters();
 
   if (g_failures == 0) {
     std::cout << "ALL CORE UNIT TESTS PASSED\n";

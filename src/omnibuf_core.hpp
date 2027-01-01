@@ -165,6 +165,288 @@ inline void append_schema_meta_json(std::string& out, const omnibuf::SchemaMeta&
 }
 
 // ============================================================================
+// External Field #0 schema validation, splitting, stripping, and attachment
+// ============================================================================
+
+[[nodiscard]] inline omnibuf::Result<void> validate_external_schema_blob(
+    std::span<const uint8_t> schema,
+    omnibuf::DecodeState& state) {
+  if (schema.size() > state.opts.max_message_bytes) {
+    return omnibuf::Error{"omnibuf: external schema exceeds max_message_bytes"};
+  }
+  size_t pos = 0;
+  const size_t n = schema.size();
+  while (pos < n) {
+    const auto [tag, tn] = omnibuf::decode_varint(schema.subspan(pos));
+    if (tn == 0 || (tag >> 4) > omnibuf::MAX_FIELD_NUMBER) {
+      return omnibuf::Error{"omnibuf: invalid or truncated tag in external schema"};
+    }
+    pos += tn;
+    const uint32_t fnum = static_cast<uint32_t>(tag >> 4);
+    const uint8_t wt = static_cast<uint8_t>(tag & 0x0Fu);
+    if (fnum != 0) {
+      return omnibuf::Error{"omnibuf: external schema must contain only Field #0 blocks"};
+    }
+    if (wt != omnibuf::WireSubMsg) {
+      return omnibuf::Error{"omnibuf: Field #0 must use WireSubMsg (12)"};
+    }
+    auto body_res = omnibuf::read_len_slice(schema, pos, 0);
+    if (!body_res) return omnibuf::Error{body_res.error()};
+    auto valid = omnibuf::validate_field0_slice(body_res.value().slice, 1, state);
+    if (!valid) return omnibuf::Error{valid.error()};
+    pos = body_res.value().next_pos;
+  }
+  return omnibuf::Result<void>::success();
+}
+
+[[nodiscard]] inline omnibuf::Result<void> validate_external_schema_blob(
+    std::span<const uint8_t> schema,
+    omnibuf::DecodeOptions opts = {}) {
+  omnibuf::DecodeState state{opts, 0};
+  return validate_external_schema_blob(schema, state);
+}
+
+[[nodiscard]] inline omnibuf::Result<std::shared_ptr<omnibuf::SchemaMeta>>
+decode_external_schema_blob(std::span<const uint8_t> schema, omnibuf::DecodeState& state) {
+  if (schema.size() > state.opts.max_message_bytes) {
+    return omnibuf::Error{"omnibuf: external schema exceeds max_message_bytes"};
+  }
+  std::shared_ptr<omnibuf::SchemaMeta> merged;
+  size_t pos = 0;
+  const size_t n = schema.size();
+  while (pos < n) {
+    const auto [tag, tn] = omnibuf::decode_varint(schema.subspan(pos));
+    if (tn == 0 || (tag >> 4) > omnibuf::MAX_FIELD_NUMBER) {
+      return omnibuf::Error{"omnibuf: invalid or truncated tag in external schema"};
+    }
+    pos += tn;
+    const uint32_t fnum = static_cast<uint32_t>(tag >> 4);
+    const uint8_t wt = static_cast<uint8_t>(tag & 0x0Fu);
+    if (fnum != 0) {
+      return omnibuf::Error{"omnibuf: external schema must contain only Field #0 blocks"};
+    }
+    if (wt != omnibuf::WireSubMsg) {
+      return omnibuf::Error{"omnibuf: Field #0 must use WireSubMsg (12)"};
+    }
+    auto body_res = omnibuf::read_len_slice(schema, pos, 0);
+    if (!body_res) return omnibuf::Error{body_res.error()};
+    auto meta_res = omnibuf::decode_schema_meta(body_res.value().slice, 1, state);
+    if (!meta_res) return omnibuf::Error{meta_res.error()};
+    omnibuf::merge_schema_meta_in_place(merged, std::move(meta_res.value()));
+    pos = body_res.value().next_pos;
+  }
+  return merged;
+}
+
+[[nodiscard]] inline omnibuf::Result<void> validate_message_framing(
+    std::span<const uint8_t> packet,
+    omnibuf::DecodeOptions opts = {}) {
+  omnibuf::DecodeState state{opts, 0};
+  if (packet.size() > state.opts.max_message_bytes) {
+    return omnibuf::Error{"omnibuf: message exceeds max_message_bytes"};
+  }
+  size_t pos = 0;
+  const size_t n = packet.size();
+  while (pos < n) {
+    const auto [tag, tn] = omnibuf::decode_varint(packet.subspan(pos));
+    if (tn == 0 || (tag >> 4) > omnibuf::MAX_FIELD_NUMBER) {
+      return omnibuf::Error{"omnibuf: invalid or truncated field tag"};
+    }
+    pos += tn;
+    const uint32_t fnum = static_cast<uint32_t>(tag >> 4);
+    const uint8_t wt = static_cast<uint8_t>(tag & 0x0Fu);
+    if (fnum == 0) {
+      if (wt != omnibuf::WireSubMsg) {
+        return omnibuf::Error{"omnibuf: Field #0 must use WireSubMsg (12)"};
+      }
+      auto body_res = omnibuf::read_len_slice(packet, pos, 0);
+      if (!body_res) return omnibuf::Error{body_res.error()};
+      auto valid = omnibuf::validate_field0_slice(body_res.value().slice, 1, state);
+      if (!valid) return omnibuf::Error{valid.error()};
+      pos = body_res.value().next_pos;
+    } else {
+      const auto sk = omnibuf::skip_value_checked(packet, pos, wt);
+      if (!sk.ok) return omnibuf::Error{"omnibuf: truncated or invalid field payload"};
+      pos = sk.next_pos;
+    }
+  }
+  return omnibuf::Result<void>::success();
+}
+
+[[nodiscard]] inline omnibuf::Result<std::optional<std::vector<uint8_t>>> extract_schema_bytes(
+    std::span<const uint8_t> packet,
+    omnibuf::DecodeOptions opts = {}) {
+  omnibuf::DecodeState state{opts, 0};
+  if (packet.size() > state.opts.max_message_bytes) {
+    return omnibuf::Error{"omnibuf: message exceeds max_message_bytes"};
+  }
+  std::vector<uint8_t> out;
+  bool found_f0 = false;
+  size_t pos = 0;
+  const size_t n = packet.size();
+  while (pos < n) {
+    const size_t field_start = pos;
+    const auto [tag, tn] = omnibuf::decode_varint(packet.subspan(pos));
+    if (tn == 0 || (tag >> 4) > omnibuf::MAX_FIELD_NUMBER) {
+      return omnibuf::Error{"omnibuf: invalid or truncated field tag"};
+    }
+    pos += tn;
+    const uint32_t fnum = static_cast<uint32_t>(tag >> 4);
+    const uint8_t wt = static_cast<uint8_t>(tag & 0x0Fu);
+    if (fnum == 0) {
+      if (wt != omnibuf::WireSubMsg) {
+        return omnibuf::Error{"omnibuf: Field #0 must use WireSubMsg (12)"};
+      }
+      auto body_res = omnibuf::read_len_slice(packet, pos, 0);
+      if (!body_res) return omnibuf::Error{body_res.error()};
+      const auto body = body_res.value().slice;
+      auto valid = omnibuf::validate_field0_slice(body, 1, state);
+      if (!valid) return omnibuf::Error{valid.error()};
+      const size_t next_pos = body_res.value().next_pos;
+      if (packet[field_start] == 0x19u) {
+        out.insert(out.end(), packet.data() + field_start, packet.data() + next_pos);
+      } else {
+        out.push_back(0x19u);
+        omnibuf::append_varint(out, body.size());
+        out.insert(out.end(), body.begin(), body.end());
+      }
+      found_f0 = true;
+      pos = next_pos;
+    } else {
+      auto val_res = omnibuf::validate_value(packet, pos, wt, 0, state);
+      if (!val_res) return omnibuf::Error{val_res.error()};
+      pos = val_res.value();
+    }
+  }
+  if (!found_f0) return std::optional<std::vector<uint8_t>>{std::nullopt};
+  return std::optional<std::vector<uint8_t>>{std::move(out)};
+}
+
+struct StripSchemaResult {
+  std::span<const uint8_t> borrowed{};
+  std::vector<uint8_t> owned;
+  bool use_owned = false;
+
+  [[nodiscard]] std::span<const uint8_t> span() const noexcept {
+    return use_owned ? std::span<const uint8_t>(owned) : borrowed;
+  }
+};
+
+[[nodiscard]] inline omnibuf::Result<StripSchemaResult> strip_schema_view(
+    std::span<const uint8_t> packet,
+    omnibuf::DecodeOptions opts = {}) {
+  omnibuf::DecodeState state{opts, 0};
+  if (packet.size() > state.opts.max_message_bytes) {
+    return omnibuf::Error{"omnibuf: message exceeds max_message_bytes"};
+  }
+  StripSchemaResult out{};
+  size_t pos = 0;
+  const size_t n = packet.size();
+  size_t f0_count = 0;
+  size_t leading_f0_end = 0;
+
+  while (pos < n) {
+    const size_t field_start = pos;
+    const auto [tag, tn] = omnibuf::decode_varint(packet.subspan(pos));
+    if (tn == 0 || (tag >> 4) > omnibuf::MAX_FIELD_NUMBER) {
+      return omnibuf::Error{"omnibuf: invalid or truncated field tag"};
+    }
+    pos += tn;
+    const uint32_t fnum = static_cast<uint32_t>(tag >> 4);
+    const uint8_t wt = static_cast<uint8_t>(tag & 0x0Fu);
+    if (fnum == 0) {
+      if (wt != omnibuf::WireSubMsg) {
+        return omnibuf::Error{"omnibuf: Field #0 must use WireSubMsg (12)"};
+      }
+      auto body_res = omnibuf::read_len_slice(packet, pos, 0);
+      if (!body_res) return omnibuf::Error{body_res.error()};
+      auto valid = omnibuf::validate_field0_slice(body_res.value().slice, 1, state);
+      if (!valid) return omnibuf::Error{valid.error()};
+      pos = body_res.value().next_pos;
+      if (f0_count == 0 && field_start == 0) {
+        leading_f0_end = pos;
+      } else if (!out.use_owned) {
+        out.use_owned = true;
+        out.owned.reserve(n - leading_f0_end);
+        if (field_start > leading_f0_end) {
+          out.owned.insert(out.owned.end(), packet.data() + leading_f0_end,
+                           packet.data() + field_start);
+        }
+      }
+      ++f0_count;
+    } else {
+      const auto sk = omnibuf::skip_value_checked(packet, pos, wt);
+      if (!sk.ok) return omnibuf::Error{"omnibuf: truncated or invalid field payload"};
+      pos = sk.next_pos;
+      if (out.use_owned) {
+        out.owned.insert(out.owned.end(), packet.data() + field_start, packet.data() + pos);
+      }
+    }
+  }
+
+  if (!out.use_owned) {
+    out.borrowed = (f0_count == 0) ? packet : packet.subspan(leading_f0_end);
+  }
+  return out;
+}
+
+[[nodiscard]] inline omnibuf::Result<std::vector<uint8_t>> strip_schema_bytes(
+    std::span<const uint8_t> packet,
+    omnibuf::DecodeOptions opts = {}) {
+  auto res = strip_schema_view(packet, opts);
+  if (!res) return omnibuf::Error{res.error()};
+  if (res.value().use_owned) return std::move(res.value().owned);
+  const auto sp = res.value().span();
+  return std::vector<uint8_t>(sp.begin(), sp.end());
+}
+
+[[nodiscard]] inline omnibuf::Result<std::vector<uint8_t>> attach_schema_bytes(
+    std::span<const uint8_t> packet,
+    std::span<const uint8_t> schema,
+    omnibuf::DecodeOptions opts = {}) {
+  if (schema.empty()) {
+    auto ok = validate_message_framing(packet, opts);
+    if (!ok) return omnibuf::Error{ok.error()};
+    return std::vector<uint8_t>(packet.begin(), packet.end());
+  }
+  auto s_ok = validate_external_schema_blob(schema, opts);
+  if (!s_ok) return omnibuf::Error{s_ok.error()};
+  auto stripped = strip_schema_view(packet, opts);
+  if (!stripped) return omnibuf::Error{stripped.error()};
+  const auto body = stripped.value().span();
+  if (schema.size() > opts.max_message_bytes ||
+      body.size() > opts.max_message_bytes - schema.size()) {
+    return omnibuf::Error{"omnibuf: attached message exceeds max_message_bytes"};
+  }
+  std::vector<uint8_t> out;
+  out.reserve(schema.size() + body.size());
+  out.insert(out.end(), schema.begin(), schema.end());
+  out.insert(out.end(), body.begin(), body.end());
+  return out;
+}
+
+[[nodiscard]] inline omnibuf::Result<std::string> decode_blind_json_with_schema(
+    std::span<const uint8_t> packet,
+    std::span<const uint8_t> external_schema,
+    omnibuf::DecodeOptions opts = {}) {
+  if (external_schema.empty()) {
+    return omnibuf::decode_blind_json(packet, opts);
+  }
+  omnibuf::DecodeState state{opts, 0};
+  auto ext_res = decode_external_schema_blob(external_schema, state);
+  if (!ext_res) return omnibuf::Error{ext_res.error()};
+  std::shared_ptr<const omnibuf::detail::BlindSchema> inherited;
+  if (ext_res.value()) {
+    auto root = std::make_shared<omnibuf::detail::BlindSchema>();
+    root->local = std::move(ext_res.value());
+    inherited = std::move(root);
+  }
+  auto obj = omnibuf::detail::decode_blind_with_schema(packet, inherited, 0, state);
+  if (!obj) return omnibuf::Error{obj.error()};
+  return omnibuf::stringify_blind_json(obj.value());
+}
+
+// ============================================================================
 // Zero-decode path parser & O(1) header-hop navigator
 // ============================================================================
 
@@ -373,7 +655,8 @@ struct ResolvedParent {
 
 [[nodiscard]] inline omnibuf::Result<ResolvedParent> navigate_to_leaf_parent(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
   if (steps.empty()) {
     return omnibuf::Error{"omnibuf: empty field path"};
   }
@@ -392,6 +675,21 @@ struct ResolvedParent {
   ResolvedParent out{};
   out.msg = packet;
   omnibuf::DecodeState state{};
+
+  if (!external_schema.empty()) {
+    if (any_named) {
+      auto ext_res = decode_external_schema_blob(external_schema, state);
+      if (!ext_res) return omnibuf::Error{ext_res.error()};
+      if (ext_res.value()) {
+        auto node = std::make_shared<omnibuf::detail::BlindSchema>();
+        node->local = std::move(ext_res.value());
+        out.active_schema = std::move(node);
+      }
+    } else {
+      auto val_res = validate_external_schema_blob(external_schema, state);
+      if (!val_res) return omnibuf::Error{val_res.error()};
+    }
+  }
 
   auto load_schema_if_needed = [&](std::span<const uint8_t> cur_msg, int depth) -> omnibuf::Result<void> {
     if (!any_named) return omnibuf::Result<void>::success();
@@ -1135,6 +1433,7 @@ struct CachedPath {
   int argc = 0;
   uint8_t depth = 0;
   bool all_numeric = true;
+  bool ext_aux_retained = false;
   uint32_t numeric_ids[kMaxPathDepth]{};
   std::vector<PathStep> steps;
   std::unique_ptr<Field0Cache> f0_cache;
@@ -1207,14 +1506,113 @@ struct CachedPath {
     }
     return lookup_f0_slow(data, sl.body, sl.len, f0_end);
   }
+
+  [[nodiscard]] OMNIBUF_NOINLINE F0LookupResult lookup_ext_schema_slow(const uint8_t* schema_ptr,
+                                                                       size_t schema_len) {
+    if (!f0_cache) {
+      f0_cache = std::make_unique<Field0Cache>();
+    }
+    auto& slots = f0_cache->slots;
+    for (size_t k = 1; k < Field0Cache::kSlots; ++k) {
+      if (slots[k].total_len == schema_len &&
+          std::memcmp(schema_ptr, slots[k].raw_ptr, schema_len) == 0) {
+        Field0CacheSlot tmp;
+        tmp.move_from(slots[k], depth);
+        for (size_t j = k; j > 0; --j) {
+          slots[j].move_from(slots[j - 1], depth);
+        }
+        slots[0].move_from(tmp, depth);
+        return {slots[0].resolved_ids, schema_len, slots[0].resolved_ok, false};
+      }
+    }
+
+    bool single_canonical = false;
+    std::span<const uint8_t> single_body{};
+    if (schema_len >= 2u && schema_ptr[0] == 0x19u) {
+      const auto sl = fast::fast_read_len_slice(schema_ptr + 1, schema_ptr + schema_len);
+      if (sl.body != nullptr && (sl.body + sl.len) == (schema_ptr + schema_len)) {
+        single_canonical = true;
+        single_body = {sl.body, sl.len};
+      }
+    }
+
+    uint32_t resolved_ids[kMaxPathDepth]{};
+    bool resolved_ok = false;
+    bool corrupt = false;
+
+    if (all_numeric) {
+      omnibuf::DecodeState state{};
+      if (single_canonical) {
+        if (!omnibuf::validate_field0_slice(single_body, 1, state)) {
+          return {nullptr, 0, false, true};
+        }
+      } else {
+        if (!validate_external_schema_blob({schema_ptr, schema_len}, state)) {
+          return {nullptr, 0, false, true};
+        }
+      }
+      std::memcpy(resolved_ids, numeric_ids, depth * sizeof(uint32_t));
+      resolved_ok = true;
+    } else if (single_canonical) {
+      fast::resolve_path_in_raw_field0(single_body, steps, resolved_ids, resolved_ok, corrupt);
+      if (corrupt) {
+        return {nullptr, 0, false, true};
+      }
+    } else {
+      omnibuf::DecodeState dec_state{};
+      auto meta_res = decode_external_schema_blob({schema_ptr, schema_len}, dec_state);
+      if (!meta_res) {
+        return {nullptr, 0, false, true};
+      }
+      auto active = std::make_shared<omnibuf::detail::BlindSchema>();
+      active->local = std::move(meta_res.value());
+      std::shared_ptr<const omnibuf::detail::BlindSchema> cur_schema = std::move(active);
+      resolved_ok = true;
+      for (size_t i = 0; i < steps.size(); ++i) {
+        uint32_t fnum = 0;
+        if (steps[i].is_numeric) {
+          fnum = steps[i].field_num;
+        } else {
+          fnum = detail::resolve_name_in_schema(cur_schema, steps[i].name);
+          if (fnum == 0u) {
+            resolved_ok = false;
+            break;
+          }
+        }
+        resolved_ids[i] = fnum;
+        if (i + 1u < steps.size()) {
+          cur_schema = omnibuf::detail::BlindSchema::child_of(cur_schema, fnum);
+        }
+      }
+    }
+
+    for (size_t j = Field0Cache::kSlots - 1; j > 0; --j) {
+      slots[j].move_from(slots[j - 1], depth);
+    }
+    slots[0].assign(schema_ptr, schema_len, resolved_ids, depth, resolved_ok);
+    return {slots[0].resolved_ids, schema_len, resolved_ok, false};
+  }
+
+  [[nodiscard]] OMNIBUF_ALWAYS_INLINE F0LookupResult lookup_ext_schema(const uint8_t* schema_ptr,
+                                                                       size_t schema_len) {
+    if (f0_cache != nullptr) [[likely]] {
+      const auto& s0 = f0_cache->slots[0];
+      if (s0.total_len == schema_len &&
+          fast::bytes_equal_fast(schema_ptr, s0.raw_ptr, schema_len)) [[likely]] {
+        return {s0.resolved_ids, schema_len, s0.resolved_ok, false};
+      }
+    }
+    return lookup_ext_schema_slow(schema_ptr, schema_len);
+  }
 };
 
 // Typed zero-decode extractors
 
 [[nodiscard]] inline omnibuf::Result<std::optional<int64_t>> get_uint_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto nav = navigate_to_leaf_parent(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto nav = navigate_to_leaf_parent(packet, steps, external_schema);
   if (!nav) return omnibuf::Error{nav.error()};
   if (!nav.value().found) return std::optional<int64_t>{std::nullopt};
 
@@ -1249,8 +1647,9 @@ struct CachedPath {
 
 [[nodiscard]] inline omnibuf::Result<std::optional<int64_t>> get_int_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto nav = navigate_to_leaf_parent(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto nav = navigate_to_leaf_parent(packet, steps, external_schema);
   if (!nav) return omnibuf::Error{nav.error()};
   if (!nav.value().found) return std::optional<int64_t>{std::nullopt};
 
@@ -1278,8 +1677,9 @@ struct CachedPath {
 
 [[nodiscard]] inline omnibuf::Result<std::optional<double>> get_float_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto nav = navigate_to_leaf_parent(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto nav = navigate_to_leaf_parent(packet, steps, external_schema);
   if (!nav) return omnibuf::Error{nav.error()};
   if (!nav.value().found) return std::optional<double>{std::nullopt};
 
@@ -1309,8 +1709,9 @@ struct TextSpanResult {
 
 [[nodiscard]] inline omnibuf::Result<TextSpanResult> get_text_view_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto nav = navigate_to_leaf_parent(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto nav = navigate_to_leaf_parent(packet, steps, external_schema);
   if (!nav) return omnibuf::Error{nav.error()};
   if (!nav.value().found) return TextSpanResult{{}, {}, false};
 
@@ -1331,8 +1732,9 @@ struct TextSpanResult {
 
 [[nodiscard]] inline omnibuf::Result<std::optional<std::string>> get_text_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto res = get_text_view_path(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto res = get_text_view_path(packet, steps, external_schema);
   if (!res) return omnibuf::Error{res.error()};
   if (!res.value().found) return std::optional<std::string>{std::nullopt};
   return std::optional<std::string>{std::string(res.value().view)};
@@ -1346,8 +1748,9 @@ struct BytesSpanResult {
 
 [[nodiscard]] inline omnibuf::Result<BytesSpanResult> get_bytes_view_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto nav = navigate_to_leaf_parent(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto nav = navigate_to_leaf_parent(packet, steps, external_schema);
   if (!nav) return omnibuf::Error{nav.error()};
   if (!nav.value().found) return BytesSpanResult{{}, {}, false};
 
@@ -1368,8 +1771,9 @@ struct BytesSpanResult {
 
 [[nodiscard]] inline omnibuf::Result<std::optional<std::vector<uint8_t>>> get_bytes_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto res = get_bytes_view_path(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto res = get_bytes_view_path(packet, steps, external_schema);
   if (!res) return omnibuf::Error{res.error()};
   if (!res.value().found) return std::optional<std::vector<uint8_t>>{std::nullopt};
   return std::optional<std::vector<uint8_t>>{
@@ -1378,8 +1782,9 @@ struct BytesSpanResult {
 
 [[nodiscard]] inline omnibuf::Result<std::optional<bool>> get_bool_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto nav = navigate_to_leaf_parent(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto nav = navigate_to_leaf_parent(packet, steps, external_schema);
   if (!nav) return omnibuf::Error{nav.error()};
   if (!nav.value().found) return std::optional<bool>{std::nullopt};
 
@@ -1394,8 +1799,9 @@ struct BytesSpanResult {
 
 [[nodiscard]] inline omnibuf::Result<std::optional<std::vector<uint8_t>>> get_submsg_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto nav = navigate_to_leaf_parent(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto nav = navigate_to_leaf_parent(packet, steps, external_schema);
   if (!nav) return omnibuf::Error{nav.error()};
   if (!nav.value().found) return std::optional<std::vector<uint8_t>>{std::nullopt};
 
@@ -1409,8 +1815,9 @@ struct BytesSpanResult {
 
 [[nodiscard]] inline omnibuf::Result<std::optional<const char*>> get_wire_type_path(
     std::span<const uint8_t> packet,
-    std::span<const PathStep> steps) {
-  auto nav = navigate_to_leaf_parent(packet, steps);
+    std::span<const PathStep> steps,
+    std::span<const uint8_t> external_schema = {}) {
+  auto nav = navigate_to_leaf_parent(packet, steps, external_schema);
   if (!nav) return omnibuf::Error{nav.error()};
   if (!nav.value().found) return std::optional<const char*>{std::nullopt};
 

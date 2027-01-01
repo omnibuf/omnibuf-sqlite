@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
   omnibuf_sqlite
-  VERSION 0.1.1
+  VERSION 0.1.2
   DESCRIPTION "Zero-dependency loadable SQLite extension for OmniBuf v1"
   LANGUAGES CXX
 )

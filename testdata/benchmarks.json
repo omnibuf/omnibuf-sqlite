@@ -5,7 +5,7 @@
     "payload": "11-field PeerUpdate",
     "sqlite_version": "3.55.0 2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985 (64-bit)",
     "platform": "darwin-arm64",
-    "extension_bytes": 487728
+    "extension_bytes": 577280
   },
   "storage": {
     "omnibuf_raw": {
@@ -15,6 +15,11 @@
     "omnibuf_field0": {
       "db_bytes": 684388352,
       "avg_payload_bytes": 576.2
+    },
+    "omnibuf_split": {
+      "db_bytes": 373313536,
+      "avg_payload_bytes": 344.2,
+      "schema_bytes": 232
     },
     "sqlite_json": {
       "db_bytes": 821272576,
@@ -26,17 +31,19 @@
     }
   },
   "queries_median_ms": {
-    "where_omnibuf_dot_path": 214.29,
-    "where_omnibuf_variadic_int": 202.84,
-    "where_omnibuf_field0_named": 270.71,
-    "where_sqlite_jsonb_extract": 335.4,
-    "where_sqlite_json_extract": 1406.43,
-    "group_by_omnibuf_dot_path": 1226.41,
-    "group_by_omnibuf_field0_named": 1405.07,
-    "group_by_sqlite_jsonb_extract": 1596.75,
-    "group_by_sqlite_json_extract": 2645.45,
-    "index_omnibuf_dot_path": 3.36,
-    "index_sqlite_jsonb_extract": 3.46,
-    "index_sqlite_json_extract": 3.14
+    "where_omnibuf_dot_path": 197.91,
+    "where_omnibuf_variadic_int": 208.04,
+    "where_omnibuf_field0_named": 256.06,
+    "where_omnibuf_split_named": 231.2,
+    "where_sqlite_jsonb_extract": 318.68,
+    "where_sqlite_json_extract": 1323.25,
+    "group_by_omnibuf_dot_path": 1132.75,
+    "group_by_omnibuf_field0_named": 1284.04,
+    "group_by_omnibuf_split_named": 1249.44,
+    "group_by_sqlite_jsonb_extract": 1408.6,
+    "group_by_sqlite_json_extract": 2436.33,
+    "index_omnibuf_dot_path": 3.05,
+    "index_sqlite_jsonb_extract": 3.11,
+    "index_sqlite_json_extract": 3.04
   }
 }

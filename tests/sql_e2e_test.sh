@@ -285,7 +285,111 @@ FROM (SELECT * FROM mixed ORDER BY id);
 ")
 assert_eq "multi_schema_and_dynamic_paths" "$MULTI_SCHEMA_OUT" "FRA,IAD,SJC,NRT,SIN,AMS|FRA,IAD,SJC,NRT,SIN,AMS|FRA,IAD,SJC,NRT,SIN,AMS|FRA,IAD,SJC,NRT,SIN,AMS|FRA,SIN,AMS"
 
-# 9. Interop with /opt/homebrew/bin/omnibuf CLI if installed
+# 9. External Field #0 schema split/strip/attach & 3-arg / 2-arg overloads
+assert_eq "extract_schema_null" "$(run_sql "SELECT omnibuf_extract_schema(NULL) IS NULL;")" "1"
+assert_eq "strip_schema_null" "$(run_sql "SELECT omnibuf_strip_schema(NULL) IS NULL;")" "1"
+assert_eq "attach_schema_null_payload" "$(run_sql "SELECT omnibuf_attach_schema(NULL, X'') IS NULL;")" "1"
+assert_eq "extract_schema_none" "$(run_sql "SELECT omnibuf_extract_schema(omnibuf_from_json('{\"a\":1}', 0)) IS NULL;")" "1"
+assert_eq "extract_schema_empty" "$(run_sql "SELECT omnibuf_extract_schema(X'') IS NULL;")" "1"
+
+SPLIT_OUT=$(run_sql "
+WITH base AS (
+  SELECT omnibuf_from_json('{\"asn\":64512,\"rssi\":-62,\"active\":true,\"score\":98.5,\"raw\":\"base64:AQID\",\"location\":{\"region\":\"eu\",\"city\":\"FRA\"}}', 1) AS full
+),
+split AS (
+  SELECT full,
+         omnibuf_extract_schema(full) AS meta,
+         omnibuf_strip_schema(full) AS body
+  FROM base
+)
+SELECT
+  length(body) < length(full),
+  omnibuf_extract_schema(body) IS NULL,
+  hex(omnibuf_attach_schema(body, meta)) = hex(full),
+  hex(omnibuf_attach_schema(body, NULL)) = hex(body),
+  hex(omnibuf_attach_schema(body, X'')) = hex(body),
+  hex(omnibuf_attach_schema(full, meta)) = hex(full),
+  omnibuf_get_uint(body, 'asn', meta),
+  omnibuf_get_int(body, 'rssi', meta),
+  omnibuf_get_bool(body, 'active', meta),
+  omnibuf_get_float(body, 'score', meta),
+  hex(omnibuf_get_bytes(body, 'raw', meta)),
+  omnibuf_get_text(body, 'location.city', meta),
+  omnibuf_get_text(omnibuf_get_submsg(body, 'location', meta), 2),
+  omnibuf_wire_type(body, 'location.city', meta),
+  omnibuf_to_json(body, meta) = omnibuf_to_json(full),
+  omnibuf_to_json(full, NULL) = omnibuf_to_json(full),
+  omnibuf_to_json(full, X'') = omnibuf_to_json(full)
+FROM split;
+")
+assert_eq "split_strip_attach_and_all_getters" "$SPLIT_OUT" "1|1|1|1|1|1|64512|-62|1|98.5|010203|FRA|FRA|string|1|1|1"
+
+# Multi-schema normalized JOIN (5 distinct schemas mapping location.city to different field numbers)
+# + constant scalar subquery external schema + LEFT JOIN NULL schema fallback
+NORM_OUT=$(run_sql "
+CREATE TABLE schemas (id INTEGER PRIMARY KEY, meta BLOB NOT NULL);
+CREATE TABLE events (id INTEGER PRIMARY KEY, schema_id INTEGER, payload BLOB NOT NULL);
+INSERT INTO schemas VALUES
+  (1, omnibuf_extract_schema(omnibuf_from_json('{\"a\":1,\"location\":{\"city\":\"FRA\"}}', 1))),
+  (2, omnibuf_extract_schema(omnibuf_from_json('{\"x\":1,\"y\":2,\"location\":{\"region\":\"us\",\"city\":\"IAD\"}}', 1))),
+  (3, omnibuf_extract_schema(omnibuf_from_json('{\"location\":{\"city\":\"SJC\"}}', 1))),
+  (4, omnibuf_extract_schema(omnibuf_from_json('{\"k1\":1,\"k2\":2,\"k3\":3,\"location\":{\"a\":1,\"b\":2,\"city\":\"NRT\"}}', 1))),
+  (5, omnibuf_extract_schema(omnibuf_from_json('{\"z\":9,\"location\":{\"city\":\"SIN\"}}', 1)));
+INSERT INTO events VALUES
+  (1, 1, omnibuf_strip_schema(omnibuf_from_json('{\"a\":1,\"location\":{\"city\":\"FRA\"}}', 1))),
+  (2, 2, omnibuf_strip_schema(omnibuf_from_json('{\"x\":1,\"y\":2,\"location\":{\"region\":\"us\",\"city\":\"IAD\"}}', 1))),
+  (3, 3, omnibuf_strip_schema(omnibuf_from_json('{\"location\":{\"city\":\"SJC\"}}', 1))),
+  (4, 4, omnibuf_strip_schema(omnibuf_from_json('{\"k1\":1,\"k2\":2,\"k3\":3,\"location\":{\"a\":1,\"b\":2,\"city\":\"NRT\"}}', 1))),
+  (5, 5, omnibuf_strip_schema(omnibuf_from_json('{\"z\":9,\"location\":{\"city\":\"SIN\"}}', 1))),
+  (6, 1, omnibuf_strip_schema(omnibuf_from_json('{\"a\":2,\"location\":{\"city\":\"AMS\"}}', 1))),
+  (7, 99, omnibuf_from_json('{\"location\":{\"city\":\"INLINE_OK\"}}', 1)),
+  (8, 99, omnibuf_strip_schema(omnibuf_from_json('{\"location\":{\"city\":\"MISSING\"}}', 1)));
+
+SELECT
+  (SELECT group_concat(city, ',') FROM (
+     SELECT omnibuf_get_text(e.payload, 'location.city', s.meta) AS city
+     FROM events e JOIN schemas s ON s.id = e.schema_id ORDER BY e.id)),
+  (SELECT group_concat(city, ',') FROM (
+     SELECT omnibuf_get_text(payload, 'location.city', (SELECT meta FROM schemas WHERE id = 1)) AS city
+     FROM events WHERE schema_id = 1 ORDER BY id)),
+  (SELECT group_concat(city, ',') FROM (
+     SELECT COALESCE(omnibuf_get_text(e.payload, 'location.city', s.meta), 'NULL') AS city
+     FROM events e LEFT JOIN schemas s ON s.id = e.schema_id ORDER BY e.id)),
+  (SELECT omnibuf_to_json(e.payload, s.meta) FROM events e JOIN schemas s ON s.id = e.schema_id WHERE e.id = 2);
+")
+assert_eq "normalized_multi_schema_join" "$NORM_OUT" 'FRA,IAD,SJC,NRT,SIN,AMS|FRA,AMS|FRA,IAD,SJC,NRT,SIN,AMS,INLINE_OK,NULL|{"location":{"city":"IAD","region":"us"},"x":1,"y":2}'
+
+# Inline Field #0 overrides external schema in both omnibuf_get_text and omnibuf_to_json
+OVERRIDE_OUT=$(run_sql "
+WITH ext AS (
+  SELECT omnibuf_extract_schema(omnibuf_from_json('{\"city\":\"EXT\",\"region\":\"eu\"}', 1)) AS s
+),
+pkt AS (
+  SELECT omnibuf_from_json('{\"legacy\":\"OLD\",\"region\":\"eu\",\"city\":\"INLINE\"}', 1) AS p
+)
+SELECT
+  omnibuf_get_text(pkt.p, 'city', ext.s),
+  omnibuf_get_text(pkt.p, 'legacy', ext.s),
+  omnibuf_get_text(pkt.p, 'region', ext.s),
+  omnibuf_to_json(pkt.p, ext.s)
+FROM ext, pkt;
+")
+assert_eq "inline_field0_overrides_external_schema" "$OVERRIDE_OUT" 'INLINE|OLD|eu|{"city":"INLINE","legacy":"OLD","region":"eu"}'
+
+# Corrupt / non-Field-#0 external schema rejection
+assert_fails "attach_rejects_non_field0_schema" "SELECT omnibuf_attach_schema(omnibuf_from_json('{\"a\":1}', 0), omnibuf_from_json('{\"a\":1}', 0));"
+assert_fails "attach_rejects_bad_f0_wt" "SELECT omnibuf_attach_schema(X'', X'0103');"
+assert_fails "attach_rejects_non_blob_schema" "SELECT omnibuf_attach_schema(X'', 'not-a-blob');"
+assert_fails "attach_rejects_corrupt_payload_with_null_schema" "SELECT omnibuf_attach_schema(X'000102', NULL);"
+assert_fails "get_text_rejects_non_field0_schema" "SELECT omnibuf_get_text(omnibuf_from_json('{\"a\":1}', 0), 'a', omnibuf_from_json('{\"a\":1}', 0));"
+assert_fails "get_uint_numeric_rejects_non_field0_schema" "SELECT omnibuf_get_uint(omnibuf_from_json('{\"a\":1}', 0), '1', omnibuf_from_json('{\"a\":1}', 0));"
+assert_fails "get_text_rejects_corrupt_schema" "SELECT omnibuf_get_text(omnibuf_from_json('{\"a\":1}', 0), 'a', X'191535');"
+assert_fails "to_json_rejects_non_field0_schema" "SELECT omnibuf_to_json(omnibuf_from_json('{\"a\":1}', 0), omnibuf_from_json('{\"a\":1}', 0));"
+assert_fails "to_json_rejects_non_blob_schema" "SELECT omnibuf_to_json(omnibuf_from_json('{\"a\":1}', 0), 'bad');"
+assert_fails "extract_schema_rejects_corrupt" "SELECT omnibuf_extract_schema(X'0103');"
+assert_fails "strip_schema_rejects_corrupt" "SELECT omnibuf_strip_schema(X'0103');"
+
+# 10. Interop with /opt/homebrew/bin/omnibuf CLI if installed
 if [[ -x "/opt/homebrew/bin/omnibuf" ]] || command -v omnibuf >/dev/null 2>&1; then
   OMNIBUF_CLI="$(command -v omnibuf || echo /opt/homebrew/bin/omnibuf)"
   CLI_HEX=$(echo '{"peer_id":"rtr-fra-01","asn":64512,"location":{"city":"FRA","country":"DE"},"latency_ms":4.25}' | "$OMNIBUF_CLI" encode | xxd -p -c 10000 | tr 'a-f' 'A-F')

@@ -105,6 +105,18 @@ void delete_cached_path(void* p) noexcept {
   delete static_cast<CachedPath*>(p);
 }
 
+struct CachedExtSchemaAux {
+  const CachedPath* owner_path = nullptr;
+  uint32_t ids[kMaxPathDepth]{};
+  uint8_t depth = 0;
+  bool resolved_ok = false;
+  bool is_empty_schema = false;
+};
+
+void delete_cached_ext_schema(void* p) noexcept {
+  delete static_cast<CachedExtSchemaAux*>(p);
+}
+
 // Sentinel address used with sqlite3_set_auxdata on variadic path arguments 2..argc-1
 // so we can detect whether every variadic argument is a query-constant expression.
 int g_const_arg_sentinel = 0;
@@ -171,8 +183,8 @@ void fn_omnibuf_valid(sqlite3_context* ctx, int argc, sqlite3_value** argv) noex
 }
 
 void fn_omnibuf_to_json(sqlite3_context* ctx, int argc, sqlite3_value** argv) noexcept {
-  if (argc != 1) {
-    sqlite3_result_error(ctx, "omnibuf_to_json expects 1 argument", -1);
+  if (argc < 1 || argc > 2) {
+    sqlite3_result_error(ctx, "omnibuf_to_json expects 1 or 2 arguments", -1);
     return;
   }
   try {
@@ -183,7 +195,27 @@ void fn_omnibuf_to_json(sqlite3_context* ctx, int argc, sqlite3_value** argv) no
       sqlite3_result_null(ctx);
       return;
     }
-    auto res = omnibuf::decode_blind_json(data);
+    if (argc == 1 || sqlite3_value_type(argv[1]) == SQLITE_NULL) {
+      auto res = omnibuf::decode_blind_json(data);
+      if (!res) {
+        sqlite3_result_error(ctx, res.error().c_str(), -1);
+        return;
+      }
+      result_text(ctx, res.value());
+      return;
+    }
+    if (sqlite3_value_type(argv[1]) != SQLITE_BLOB) {
+      sqlite3_result_error(ctx, "omnibuf: schema must be a BLOB", -1);
+      return;
+    }
+    const void* sptr = sqlite3_value_blob(argv[1]);
+    const int slen = sqlite3_value_bytes(argv[1]);
+    std::span<const uint8_t> schema;
+    if (slen > 0) {
+      schema = std::span<const uint8_t>(static_cast<const uint8_t*>(sptr),
+                                        static_cast<size_t>(slen));
+    }
+    auto res = decode_blind_json_with_schema(data, schema);
     if (!res) {
       sqlite3_result_error(ctx, res.error().c_str(), -1);
       return;
@@ -260,6 +292,114 @@ void fn_omnibuf_schema(sqlite3_context* ctx, int argc, sqlite3_value** argv) noe
     sqlite3_result_error(ctx, e.what(), -1);
   } catch (...) {
     sqlite3_result_error(ctx, "omnibuf_schema: internal error", -1);
+  }
+}
+
+void fn_omnibuf_extract_schema(sqlite3_context* ctx, int argc, sqlite3_value** argv) noexcept {
+  if (argc != 1) {
+    sqlite3_result_error(ctx, "omnibuf_extract_schema expects 1 argument", -1);
+    return;
+  }
+  try {
+    std::span<const uint8_t> data;
+    bool is_null = false;
+    if (!extract_blob_arg(ctx, argv[0], data, is_null)) return;
+    if (is_null) {
+      sqlite3_result_null(ctx);
+      return;
+    }
+    auto res = extract_schema_bytes(data);
+    if (!res) {
+      sqlite3_result_error(ctx, res.error().c_str(), -1);
+      return;
+    }
+    if (!res.value().has_value()) {
+      sqlite3_result_null(ctx);
+      return;
+    }
+    result_blob(ctx, *res.value());
+  } catch (const std::exception& e) {
+    sqlite3_result_error(ctx, e.what(), -1);
+  } catch (...) {
+    sqlite3_result_error(ctx, "omnibuf_extract_schema: internal error", -1);
+  }
+}
+
+void fn_omnibuf_strip_schema(sqlite3_context* ctx, int argc, sqlite3_value** argv) noexcept {
+  if (argc != 1) {
+    sqlite3_result_error(ctx, "omnibuf_strip_schema expects 1 argument", -1);
+    return;
+  }
+  try {
+    std::span<const uint8_t> data;
+    bool is_null = false;
+    if (!extract_blob_arg(ctx, argv[0], data, is_null)) return;
+    if (is_null) {
+      sqlite3_result_null(ctx);
+      return;
+    }
+    auto res = strip_schema_view(data);
+    if (!res) {
+      sqlite3_result_error(ctx, res.error().c_str(), -1);
+      return;
+    }
+    result_blob_span(ctx, res.value().span());
+  } catch (const std::exception& e) {
+    sqlite3_result_error(ctx, e.what(), -1);
+  } catch (...) {
+    sqlite3_result_error(ctx, "omnibuf_strip_schema: internal error", -1);
+  }
+}
+
+void fn_omnibuf_attach_schema(sqlite3_context* ctx, int argc, sqlite3_value** argv) noexcept {
+  if (argc != 2) {
+    sqlite3_result_error(ctx, "omnibuf_attach_schema expects 2 arguments", -1);
+    return;
+  }
+  try {
+    std::span<const uint8_t> data;
+    bool is_null = false;
+    if (!extract_blob_arg(ctx, argv[0], data, is_null)) return;
+    if (is_null) {
+      sqlite3_result_null(ctx);
+      return;
+    }
+    const int t1 = sqlite3_value_type(argv[1]);
+    if (t1 == SQLITE_NULL) {
+      auto ok = validate_message_framing(data);
+      if (!ok) {
+        sqlite3_result_error(ctx, ok.error().c_str(), -1);
+        return;
+      }
+      result_blob_span(ctx, data);
+      return;
+    }
+    if (t1 != SQLITE_BLOB) {
+      sqlite3_result_error(ctx, "omnibuf: schema must be a BLOB", -1);
+      return;
+    }
+    const void* sptr = sqlite3_value_blob(argv[1]);
+    const int slen = sqlite3_value_bytes(argv[1]);
+    if (slen <= 0) {
+      auto ok = validate_message_framing(data);
+      if (!ok) {
+        sqlite3_result_error(ctx, ok.error().c_str(), -1);
+        return;
+      }
+      result_blob_span(ctx, data);
+      return;
+    }
+    std::span<const uint8_t> schema(static_cast<const uint8_t*>(sptr), static_cast<size_t>(slen));
+    auto res = attach_schema_bytes(data, schema);
+    if (!res) {
+      sqlite3_result_error(ctx, res.error().c_str(), -1);
+      return;
+    }
+    result_blob(ctx, res.value());
+  } catch (const std::exception& e) {
+    sqlite3_result_error(ctx, e.what(), -1);
+  } catch (...) {
+    sqlite3_result_error(ctx, "omnibuf_attach_schema: internal error", -1);
   }
 }
 
@@ -389,10 +529,11 @@ template <GetKind Kind>
 OMNIBUF_NOINLINE void run_slow_getter_steps(sqlite3_context* ctx,
                                             std::span<const uint8_t> data,
                                             std::span<const PathStep> steps,
-                                            const char* fn_name) noexcept {
+                                            const char* fn_name,
+                                            std::span<const uint8_t> external_schema = {}) noexcept {
   try {
     if constexpr (Kind == GetKind::Uint) {
-      auto res = get_uint_path(data, steps);
+      auto res = get_uint_path(data, steps, external_schema);
       if (!res) {
         sqlite3_result_error(ctx, res.error().c_str(), -1);
       } else if (!res.value().has_value()) {
@@ -401,7 +542,7 @@ OMNIBUF_NOINLINE void run_slow_getter_steps(sqlite3_context* ctx,
         sqlite3_result_int64(ctx, *res.value());
       }
     } else if constexpr (Kind == GetKind::Int) {
-      auto res = get_int_path(data, steps);
+      auto res = get_int_path(data, steps, external_schema);
       if (!res) {
         sqlite3_result_error(ctx, res.error().c_str(), -1);
       } else if (!res.value().has_value()) {
@@ -410,7 +551,7 @@ OMNIBUF_NOINLINE void run_slow_getter_steps(sqlite3_context* ctx,
         sqlite3_result_int64(ctx, *res.value());
       }
     } else if constexpr (Kind == GetKind::Float) {
-      auto res = get_float_path(data, steps);
+      auto res = get_float_path(data, steps, external_schema);
       if (!res) {
         sqlite3_result_error(ctx, res.error().c_str(), -1);
       } else if (!res.value().has_value()) {
@@ -419,7 +560,7 @@ OMNIBUF_NOINLINE void run_slow_getter_steps(sqlite3_context* ctx,
         sqlite3_result_double(ctx, *res.value());
       }
     } else if constexpr (Kind == GetKind::Text) {
-      auto res = get_text_view_path(data, steps);
+      auto res = get_text_view_path(data, steps, external_schema);
       if (!res) {
         sqlite3_result_error(ctx, res.error().c_str(), -1);
       } else if (!res.value().found) {
@@ -428,7 +569,7 @@ OMNIBUF_NOINLINE void run_slow_getter_steps(sqlite3_context* ctx,
         result_text(ctx, res.value().view);
       }
     } else if constexpr (Kind == GetKind::Bytes) {
-      auto res = get_bytes_view_path(data, steps);
+      auto res = get_bytes_view_path(data, steps, external_schema);
       if (!res) {
         sqlite3_result_error(ctx, res.error().c_str(), -1);
       } else if (!res.value().found) {
@@ -437,7 +578,7 @@ OMNIBUF_NOINLINE void run_slow_getter_steps(sqlite3_context* ctx,
         result_blob_span(ctx, res.value().view);
       }
     } else if constexpr (Kind == GetKind::Bool) {
-      auto res = get_bool_path(data, steps);
+      auto res = get_bool_path(data, steps, external_schema);
       if (!res) {
         sqlite3_result_error(ctx, res.error().c_str(), -1);
       } else if (!res.value().has_value()) {
@@ -446,7 +587,7 @@ OMNIBUF_NOINLINE void run_slow_getter_steps(sqlite3_context* ctx,
         sqlite3_result_int(ctx, *res.value() ? 1 : 0);
       }
     } else if constexpr (Kind == GetKind::SubMsg) {
-      auto res = get_submsg_path(data, steps);
+      auto res = get_submsg_path(data, steps, external_schema);
       if (!res) {
         sqlite3_result_error(ctx, res.error().c_str(), -1);
       } else if (!res.value().has_value()) {
@@ -455,7 +596,7 @@ OMNIBUF_NOINLINE void run_slow_getter_steps(sqlite3_context* ctx,
         result_blob(ctx, *res.value());
       }
     } else if constexpr (Kind == GetKind::WireType) {
-      auto res = get_wire_type_path(data, steps);
+      auto res = get_wire_type_path(data, steps, external_schema);
       if (!res) {
         sqlite3_result_error(ctx, res.error().c_str(), -1);
       } else if (!res.value().has_value()) {
@@ -788,11 +929,221 @@ OMNIBUF_NOINLINE void dispatch_variadic_getter(sqlite3_context* ctx,
 }
 
 template <GetKind Kind>
+OMNIBUF_ALWAYS_INLINE inline void dispatch_two_arg_with_cached(sqlite3_context* ctx,
+                                                               CachedPath* cached,
+                                                               const uint8_t* ptr,
+                                                               size_t len,
+                                                               const char* fn_name) noexcept {
+  constexpr bool kMergeSubmsg = (Kind == GetKind::SubMsg);
+  if (cached->all_numeric) {
+    const auto res = fast::fast_locate_numeric_leaf<false, kMergeSubmsg>(
+        ptr, len, 0, cached->numeric_ids, cached->depth);
+    const auto st = res.status();
+    if (st == FastLocateStatus::Found) [[likely]] {
+      emit_fast_leaf_value<Kind>(ctx, res);
+      return;
+    }
+    if (st == FastLocateStatus::NotFound) {
+      sqlite3_result_null(ctx);
+      return;
+    }
+    if (st == FastLocateStatus::Corrupt) {
+      sqlite3_result_error(ctx, "omnibuf: corrupt packet", -1);
+      return;
+    }
+    run_slow_getter_steps<Kind>(ctx, {ptr, len}, cached->steps, fn_name);
+    return;
+  }
+
+  // Named or hybrid path: check Field #0 MRU cache (O(1) memcmp on leading Field #0).
+  const auto f0 = cached->lookup_f0(ptr, len);
+  if (f0.hit_resolved) [[likely]] {
+    const auto res = fast::fast_locate_numeric_leaf<true, kMergeSubmsg>(
+        ptr, len, f0.f0_end, f0.ids, cached->depth);
+    const auto st = res.status();
+    if (st == FastLocateStatus::Found) [[likely]] {
+      emit_fast_leaf_value<Kind>(ctx, res);
+      return;
+    }
+    if (st == FastLocateStatus::NotFound) {
+      sqlite3_result_null(ctx);
+      return;
+    }
+    if (st == FastLocateStatus::Corrupt) {
+      sqlite3_result_error(ctx, "omnibuf: corrupt packet", -1);
+      return;
+    }
+    run_slow_getter_steps<Kind>(ctx, {ptr, len}, cached->steps, fn_name);
+    return;
+  }
+  if (f0.corrupt) [[unlikely]] {
+    sqlite3_result_error(ctx, "omnibuf: corrupt Field #0 SchemaMeta", -1);
+    return;
+  }
+  run_slow_getter_steps<Kind>(ctx, {ptr, len}, cached->steps, fn_name);
+}
+
+template <GetKind Kind>
+OMNIBUF_NOINLINE void run_external_schema_init_or_slow(sqlite3_context* ctx,
+                                                       sqlite3_value** argv,
+                                                       const uint8_t* ptr,
+                                                       size_t len,
+                                                       const char* fn_name) noexcept {
+  constexpr bool kMergeSubmsg = (Kind == GetKind::SubMsg);
+  try {
+    auto parsed = std::make_unique<CachedPath>();
+    bool path_null = false;
+    if (!parse_path_args(ctx, 2, argv, 1, parsed->steps, path_null)) return;
+    if (path_null) {
+      sqlite3_result_null(ctx);
+      return;
+    }
+    parsed->finalize(2);
+    CachedPath* raw = parsed.get();
+
+    const uint8_t* sptr = static_cast<const uint8_t*>(sqlite3_value_blob(argv[2]));
+    const int raw_slen = sqlite3_value_bytes(argv[2]);
+    const size_t slen = raw_slen > 0 ? static_cast<size_t>(raw_slen) : 0u;
+
+    auto ext_aux = std::make_unique<CachedExtSchemaAux>();
+    ext_aux->owner_path = raw;
+    ext_aux->depth = raw->depth;
+
+    if (slen == 0u) {
+      ext_aux->is_empty_schema = true;
+      dispatch_two_arg_with_cached<Kind>(ctx, raw, ptr, len, fn_name);
+    } else {
+      const auto ext = raw->lookup_ext_schema(sptr, slen);
+      if (ext.corrupt) {
+        sqlite3_result_error(ctx, "omnibuf: invalid or corrupt external Field #0 schema", -1);
+        return;
+      }
+      ext_aux->resolved_ok = ext.hit_resolved;
+      if (ext.hit_resolved) {
+        std::memcpy(ext_aux->ids, ext.ids, raw->depth * sizeof(uint32_t));
+        const auto res = raw->all_numeric
+            ? fast::fast_locate_numeric_leaf<false, kMergeSubmsg>(ptr, len, 0, ext.ids, raw->depth)
+            : fast::fast_locate_numeric_leaf<true, kMergeSubmsg>(ptr, len, 0, ext.ids, raw->depth);
+        const auto st = res.status();
+        if (st == FastLocateStatus::Found) {
+          emit_fast_leaf_value<Kind>(ctx, res);
+        } else if (st == FastLocateStatus::NotFound) {
+          sqlite3_result_null(ctx);
+        } else if (st == FastLocateStatus::Corrupt) {
+          sqlite3_result_error(ctx, "omnibuf: corrupt packet", -1);
+        } else {
+          run_slow_getter_steps<Kind>(ctx, {ptr, len}, raw->steps, fn_name, {sptr, slen});
+        }
+      } else {
+        run_slow_getter_steps<Kind>(ctx, {ptr, len}, raw->steps, fn_name, {sptr, slen});
+      }
+    }
+
+    sqlite3_set_auxdata(ctx, 1, parsed.release(), delete_cached_path);
+    if (sqlite3_get_auxdata(ctx, 1) == raw) {
+      sqlite3_set_auxdata(ctx, 2, ext_aux.release(), delete_cached_ext_schema);
+      raw->ext_aux_retained = (sqlite3_get_auxdata(ctx, 2) != nullptr);
+    }
+  } catch (const std::exception& e) {
+    sqlite3_result_error(ctx, e.what(), -1);
+  } catch (...) {
+    std::string msg = std::string(fn_name) + ": internal error";
+    sqlite3_result_error(ctx, msg.c_str(), -1);
+  }
+}
+
+template <GetKind Kind>
+OMNIBUF_ALWAYS_INLINE inline void dispatch_external_schema_getter(sqlite3_context* ctx,
+                                                                  sqlite3_value** argv,
+                                                                  const uint8_t* ptr,
+                                                                  size_t len,
+                                                                  const char* fn_name) noexcept {
+  constexpr bool kMergeSubmsg = (Kind == GetKind::SubMsg);
+  auto* cached = static_cast<CachedPath*>(sqlite3_get_auxdata(ctx, 1));
+  if (cached != nullptr && cached->argc == 2) [[likely]] {
+    // Ultra-hot path A: constant / scalar-subquery schema cached in arg 2 auxdata (ZERO memcmp!).
+    if (cached->ext_aux_retained) {
+      auto* ext_aux = static_cast<CachedExtSchemaAux*>(sqlite3_get_auxdata(ctx, 2));
+      if (ext_aux != nullptr && ext_aux->owner_path == cached) [[likely]] {
+        if (ext_aux->is_empty_schema) [[unlikely]] {
+          dispatch_two_arg_with_cached<Kind>(ctx, cached, ptr, len, fn_name);
+          return;
+        }
+        if (ext_aux->resolved_ok) [[likely]] {
+          const auto res = cached->all_numeric
+              ? fast::fast_locate_numeric_leaf<false, kMergeSubmsg>(
+                    ptr, len, 0, ext_aux->ids, ext_aux->depth)
+              : fast::fast_locate_numeric_leaf<true, kMergeSubmsg>(
+                    ptr, len, 0, ext_aux->ids, ext_aux->depth);
+          const auto st = res.status();
+          if (st == FastLocateStatus::Found) [[likely]] {
+            emit_fast_leaf_value<Kind>(ctx, res);
+            return;
+          }
+          if (st == FastLocateStatus::NotFound) {
+            sqlite3_result_null(ctx);
+            return;
+          }
+          if (st == FastLocateStatus::Corrupt) {
+            sqlite3_result_error(ctx, "omnibuf: corrupt packet", -1);
+            return;
+          }
+        }
+        const uint8_t* sptr = static_cast<const uint8_t*>(sqlite3_value_blob(argv[2]));
+        const int raw_slen = sqlite3_value_bytes(argv[2]);
+        const size_t slen = raw_slen > 0 ? static_cast<size_t>(raw_slen) : 0u;
+        run_slow_getter_steps<Kind>(ctx, {ptr, len}, cached->steps, fn_name, {sptr, slen});
+        return;
+      }
+    }
+
+    // Hot path B: JOIN column schema (e.g. s.meta) with constant path in arg 1 auxdata.
+    const uint8_t* sptr = static_cast<const uint8_t*>(sqlite3_value_blob(argv[2]));
+    const int raw_slen = sqlite3_value_bytes(argv[2]);
+    const size_t slen = raw_slen > 0 ? static_cast<size_t>(raw_slen) : 0u;
+    if (slen == 0u) [[unlikely]] {
+      dispatch_two_arg_with_cached<Kind>(ctx, cached, ptr, len, fn_name);
+      return;
+    }
+    const auto ext = cached->lookup_ext_schema(sptr, slen);
+    if (ext.hit_resolved) [[likely]] {
+      const auto res = cached->all_numeric
+          ? fast::fast_locate_numeric_leaf<false, kMergeSubmsg>(
+                ptr, len, 0, ext.ids, cached->depth)
+          : fast::fast_locate_numeric_leaf<true, kMergeSubmsg>(
+                ptr, len, 0, ext.ids, cached->depth);
+      const auto st = res.status();
+      if (st == FastLocateStatus::Found) [[likely]] {
+        emit_fast_leaf_value<Kind>(ctx, res);
+        return;
+      }
+      if (st == FastLocateStatus::NotFound) {
+        sqlite3_result_null(ctx);
+        return;
+      }
+      if (st == FastLocateStatus::Corrupt) {
+        sqlite3_result_error(ctx, "omnibuf: corrupt packet", -1);
+        return;
+      }
+      run_slow_getter_steps<Kind>(ctx, {ptr, len}, cached->steps, fn_name, {sptr, slen});
+      return;
+    }
+    if (ext.corrupt) [[unlikely]] {
+      sqlite3_result_error(ctx, "omnibuf: invalid or corrupt external Field #0 schema", -1);
+      return;
+    }
+    run_slow_getter_steps<Kind>(ctx, {ptr, len}, cached->steps, fn_name, {sptr, slen});
+    return;
+  }
+
+  run_external_schema_init_or_slow<Kind>(ctx, argv, ptr, len, fn_name);
+}
+
+template <GetKind Kind>
 OMNIBUF_ALWAYS_INLINE inline void dispatch_fast_getter(sqlite3_context* ctx,
                                                 int argc,
                                                 sqlite3_value** argv,
                                                 const char* fn_name) noexcept {
-  constexpr bool kMergeSubmsg = (Kind == GetKind::SubMsg);
   if (argc < 2) [[unlikely]] {
     error_min_two_args(ctx, fn_name);
     return;
@@ -815,58 +1166,31 @@ OMNIBUF_ALWAYS_INLINE inline void dispatch_fast_getter(sqlite3_context* ctx,
   // cached in SQLite auxdata with zero-alloc numeric walker + Field #0 MRU cache.
   if (argc == 2) [[likely]] {
     auto* cached = static_cast<CachedPath*>(sqlite3_get_auxdata(ctx, 1));
-    if (cached != nullptr) [[likely]] {
-      if (cached->all_numeric) {
-        const auto res = fast::fast_locate_numeric_leaf<false, kMergeSubmsg>(
-            ptr, len, 0, cached->numeric_ids, cached->depth);
-        const auto st = res.status();
-        if (st == FastLocateStatus::Found) [[likely]] {
-          emit_fast_leaf_value<Kind>(ctx, res);
-          return;
-        }
-        if (st == FastLocateStatus::NotFound) {
-          sqlite3_result_null(ctx);
-          return;
-        }
-        if (st == FastLocateStatus::Corrupt) {
-          sqlite3_result_error(ctx, "omnibuf: corrupt packet", -1);
-          return;
-        }
-        run_slow_getter_steps<Kind>(ctx, {ptr, len}, cached->steps, fn_name);
-        return;
-      }
-
-      // Named or hybrid path: check Field #0 MRU cache (O(1) memcmp on leading Field #0).
-      const auto f0 = cached->lookup_f0(ptr, len);
-      if (f0.hit_resolved) [[likely]] {
-        const auto res = fast::fast_locate_numeric_leaf<true, kMergeSubmsg>(
-            ptr, len, f0.f0_end, f0.ids, cached->depth);
-        const auto st = res.status();
-        if (st == FastLocateStatus::Found) [[likely]] {
-          emit_fast_leaf_value<Kind>(ctx, res);
-          return;
-        }
-        if (st == FastLocateStatus::NotFound) {
-          sqlite3_result_null(ctx);
-          return;
-        }
-        if (st == FastLocateStatus::Corrupt) {
-          sqlite3_result_error(ctx, "omnibuf: corrupt packet", -1);
-          return;
-        }
-        run_slow_getter_steps<Kind>(ctx, {ptr, len}, cached->steps, fn_name);
-        return;
-      }
-      if (f0.corrupt) [[unlikely]] {
-        sqlite3_result_error(ctx, "omnibuf: corrupt Field #0 SchemaMeta", -1);
-        return;
-      }
-      run_slow_getter_steps<Kind>(ctx, {ptr, len}, cached->steps, fn_name);
+    if (cached != nullptr && cached->argc == 2) [[likely]] {
+      dispatch_two_arg_with_cached<Kind>(ctx, cached, ptr, len, fn_name);
       return;
     }
 
-    run_cached_path_slow_or_init<Kind>(ctx, argc, argv, ptr, len, fn_name);
+    run_cached_path_slow_or_init<Kind>(ctx, 2, argv, ptr, len, fn_name);
     return;
+  }
+
+  // Hot path 2: 3-arg call with external Field #0 schema BLOB (or NULL fallback to 2-arg).
+  if (argc == 3) {
+    const int t2 = sqlite3_value_type(argv[2]);
+    if (t2 == SQLITE_BLOB) [[likely]] {
+      dispatch_external_schema_getter<Kind>(ctx, argv, ptr, len, fn_name);
+      return;
+    }
+    if (t2 == SQLITE_NULL) {
+      auto* cached = static_cast<CachedPath*>(sqlite3_get_auxdata(ctx, 1));
+      if (cached != nullptr && cached->argc == 2) [[likely]] {
+        dispatch_two_arg_with_cached<Kind>(ctx, cached, ptr, len, fn_name);
+        return;
+      }
+      run_cached_path_slow_or_init<Kind>(ctx, 2, argv, ptr, len, fn_name);
+      return;
+    }
   }
 
   dispatch_variadic_getter<Kind>(ctx, argc, argv, ptr, len, fn_name);
@@ -1489,9 +1813,13 @@ extern "C" OMNIBUF_SQLITE_EXPORT int sqlite3_omnibuf_init(
   static constexpr ScalarFnSpec kFunctions[] = {
       {"omnibuf_valid", 1, fn_omnibuf_valid},
       {"omnibuf_to_json", 1, fn_omnibuf_to_json},
+      {"omnibuf_to_json", 2, fn_omnibuf_to_json},
       {"omnibuf_from_json", 1, fn_omnibuf_from_json},
       {"omnibuf_from_json", 2, fn_omnibuf_from_json},
       {"omnibuf_schema", 1, fn_omnibuf_schema},
+      {"omnibuf_extract_schema", 1, fn_omnibuf_extract_schema},
+      {"omnibuf_strip_schema", 1, fn_omnibuf_strip_schema},
+      {"omnibuf_attach_schema", 2, fn_omnibuf_attach_schema},
       {"omnibuf_get_uint", -1, fn_omnibuf_get_uint},
       {"omnibuf_get_int", -1, fn_omnibuf_get_int},
       {"omnibuf_get_float", -1, fn_omnibuf_get_float},

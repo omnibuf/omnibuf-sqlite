@@ -202,6 +202,7 @@ def main() -> None:
         tmp = Path(tmpdir)
         db_obuf_raw = str(tmp / "obuf_raw.db")
         db_obuf_f0 = str(tmp / "obuf_f0.db")
+        db_obuf_split = str(tmp / "obuf_split.db")
         db_json = str(tmp / "json.db")
         db_jsonb = str(tmp / "jsonb.db")
 
@@ -231,7 +232,40 @@ def main() -> None:
             """
             run_sqlite(sqlite3_bin, db_path, ext_path, sql)
 
-        print(f"Populating {ROWS:,} canonical 11-field PeerUpdate rows across 4 SQLite databases...")
+        def populate_split(db_path: str) -> None:
+            values_sql = ",\n".join(
+                f"({idx}, omnibuf_from_json({sql_quote(named_json)}, 1))"
+                for idx, _num_json, named_json in templates
+            )
+            sql = f"""
+            PRAGMA journal_mode = OFF;
+            PRAGMA synchronous = OFF;
+            PRAGMA temp_store = MEMORY;
+            CREATE TEMP TABLE full_templates (idx INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+            INSERT INTO full_templates(idx, payload) VALUES
+            {values_sql};
+            CREATE TABLE schemas (id INTEGER PRIMARY KEY, meta BLOB NOT NULL);
+            INSERT INTO schemas(id, meta)
+            SELECT 1, omnibuf_extract_schema(payload) FROM full_templates WHERE idx = 0;
+            CREATE TEMP TABLE templates (idx INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+            INSERT INTO templates(idx, payload)
+            SELECT idx, omnibuf_strip_schema(payload) FROM full_templates;
+            CREATE TABLE events (id INTEGER PRIMARY KEY, schema_id INTEGER NOT NULL, payload BLOB NOT NULL);
+            WITH RECURSIVE cnt(x) AS (
+              SELECT 1
+              UNION ALL
+              SELECT x + 1 FROM cnt WHERE x < {ROWS}
+            )
+            INSERT INTO events(id, schema_id, payload)
+            SELECT cnt.x, 1, t.payload
+            FROM cnt
+            JOIN templates t ON t.idx = (cnt.x % 10);
+            DROP TABLE templates;
+            DROP TABLE full_templates;
+            """
+            run_sqlite(sqlite3_bin, db_path, ext_path, sql)
+
+        print(f"Populating {ROWS:,} canonical 11-field PeerUpdate rows across 5 SQLite databases...")
         t_pop = time.perf_counter()
         populate(
             db_obuf_raw,
@@ -243,6 +277,7 @@ def main() -> None:
             "BLOB",
             lambda _num_j, named_j: f"omnibuf_from_json({sql_quote(named_j)}, 1)",
         )
+        populate_split(db_obuf_split)
         populate(
             db_json,
             "TEXT",
@@ -257,6 +292,7 @@ def main() -> None:
 
         size_obuf_raw = os.path.getsize(db_obuf_raw)
         size_obuf_f0 = os.path.getsize(db_obuf_f0)
+        size_obuf_split = os.path.getsize(db_obuf_split)
         size_json = os.path.getsize(db_json)
         size_jsonb = os.path.getsize(db_jsonb)
 
@@ -265,6 +301,12 @@ def main() -> None:
         )
         avg_bytes_obuf_f0 = float(
             run_sqlite(sqlite3_bin, db_obuf_f0, ext_path, "SELECT avg(length(payload)) FROM events;")
+        )
+        avg_bytes_obuf_split = float(
+            run_sqlite(sqlite3_bin, db_obuf_split, ext_path, "SELECT avg(length(payload)) FROM events;")
+        )
+        schema_bytes_obuf_split = int(
+            run_sqlite(sqlite3_bin, db_obuf_split, ext_path, "SELECT length(meta) FROM schemas WHERE id = 1;")
         )
         avg_bytes_json = float(
             run_sqlite(sqlite3_bin, db_json, ext_path, "SELECT avg(length(payload)) FROM events;")
@@ -295,6 +337,13 @@ def main() -> None:
             "SELECT count(*) FROM events WHERE omnibuf_get_text(payload, 'location.city') = 'FRA';",
             RUNS,
         )
+        t_obuf_split, _, c_split = bench_query(
+            sqlite3_bin,
+            db_obuf_split,
+            ext_path,
+            "SELECT count(*) FROM events e JOIN schemas s ON s.id = e.schema_id WHERE omnibuf_get_text(e.payload, 'location.city', s.meta) = 'FRA';",
+            RUNS,
+        )
         t_jsonb, _, c4 = bench_query(
             sqlite3_bin,
             db_jsonb,
@@ -311,8 +360,8 @@ def main() -> None:
         )
 
         expected = str(ROWS // 10)
-        assert c1 == expected and c2 == expected and c3 == expected and c4 == expected and c5 == expected, (
-            f"Count mismatch: {c1}, {c2}, {c3}, {c4}, {c5} (expected {expected})"
+        assert c1 == expected and c2 == expected and c3 == expected and c_split == expected and c4 == expected and c5 == expected, (
+            f"Count mismatch: {c1}, {c2}, {c3}, {c_split}, {c4}, {c5} (expected {expected})"
         )
 
         print(f"Benchmarking GROUP BY city ({RUNS} runs, median)...")
@@ -330,6 +379,13 @@ def main() -> None:
             "SELECT omnibuf_get_text(payload, 'location.city') AS city, count(*) FROM events GROUP BY 1 ORDER BY 1;",
             RUNS,
         )
+        g_obuf_split, _, g_split = bench_query(
+            sqlite3_bin,
+            db_obuf_split,
+            ext_path,
+            "SELECT omnibuf_get_text(e.payload, 'location.city', s.meta) AS city, count(*) FROM events e JOIN schemas s ON s.id = e.schema_id GROUP BY 1 ORDER BY 1;",
+            RUNS,
+        )
         g_jsonb, _, g3 = bench_query(
             sqlite3_bin,
             db_jsonb,
@@ -344,7 +400,7 @@ def main() -> None:
             "SELECT json_extract(payload, '$.location.city') AS city, count(*) FROM events GROUP BY 1 ORDER BY 1;",
             RUNS,
         )
-        assert g1 == g2 == g3 == g4, f"GROUP BY mismatch:\n{g1}\nvs\n{g4}"
+        assert g1 == g2 == g_split == g3 == g4, f"GROUP BY mismatch:\n{g1}\nvs\n{g_split}\nvs\n{g4}"
 
         print(f"Benchmarking expression index scan ({RUNS} runs, median)...")
         run_sqlite(
@@ -401,6 +457,11 @@ def main() -> None:
             "storage": {
                 "omnibuf_raw": {"db_bytes": size_obuf_raw, "avg_payload_bytes": round(avg_bytes_obuf_raw, 2)},
                 "omnibuf_field0": {"db_bytes": size_obuf_f0, "avg_payload_bytes": round(avg_bytes_obuf_f0, 2)},
+                "omnibuf_split": {
+                    "db_bytes": size_obuf_split,
+                    "avg_payload_bytes": round(avg_bytes_obuf_split, 2),
+                    "schema_bytes": schema_bytes_obuf_split,
+                },
                 "sqlite_json": {"db_bytes": size_json, "avg_payload_bytes": round(avg_bytes_json, 2)},
                 "sqlite_jsonb": {"db_bytes": size_jsonb, "avg_payload_bytes": round(avg_bytes_jsonb, 2)},
             },
@@ -408,10 +469,12 @@ def main() -> None:
                 "where_omnibuf_dot_path": round(t_obuf_num, 2),
                 "where_omnibuf_variadic_int": round(t_obuf_var, 2),
                 "where_omnibuf_field0_named": round(t_obuf_f0, 2),
+                "where_omnibuf_split_named": round(t_obuf_split, 2),
                 "where_sqlite_jsonb_extract": round(t_jsonb, 2),
                 "where_sqlite_json_extract": round(t_json, 2),
                 "group_by_omnibuf_dot_path": round(g_obuf_num, 2),
                 "group_by_omnibuf_field0_named": round(g_obuf_f0, 2),
+                "group_by_omnibuf_split_named": round(g_obuf_split, 2),
                 "group_by_sqlite_jsonb_extract": round(g_jsonb, 2),
                 "group_by_sqlite_json_extract": round(g_json, 2),
                 "index_omnibuf_dot_path": round(i_obuf, 2),
