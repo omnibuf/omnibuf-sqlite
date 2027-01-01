@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: C++20 Build & SQLite Integration Tests
+    runs-on: ubuntu-24.04
+    env:
+      CXX: clang++
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install SQLite CLI and development headers
+        run: sudo apt-get update && sudo apt-get install -y sqlite3 libsqlite3-dev xxd
+
+      - name: Install tools via mise
+        uses: jdx/mise-action@v5
+        with:
+          install: true
+
+      - name: Run full CI suite
+        run: just ci
+
+      - name: Verify zero libsqlite3 runtime dependency
+        run: |
+          ldd build/omnibuf.so
+          if ldd build/omnibuf.so | grep -q libsqlite3; then
+            echo "ERROR: omnibuf.so must not link libsqlite3" >&2
+            exit 1
+          fi

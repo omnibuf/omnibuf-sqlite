@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Full CI Gate
+    runs-on: ubuntu-24.04
+    env:
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install SQLite CLI and development headers
+        run: sudo apt-get update && sudo apt-get install -y sqlite3 libsqlite3-dev xxd
+
+      - name: Install tools via mise
+        uses: jdx/mise-action@v5
+        with:
+          install: true
+
+      - name: Run full CI suite
+        run: just ci
+
+  build:
+    name: Build omnibuf SQLite extension (${{ matrix.os_label }})
+    needs: verify
+    timeout-minutes: 25
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            os_label: linux-amd64
+            ext: tar.gz
+            lib_name: omnibuf.so
+          - runner: ubuntu-24.04-arm
+            os_label: linux-arm64
+            ext: tar.gz
+            lib_name: omnibuf.so
+          - runner: macos-15
+            os_label: darwin-arm64
+            ext: tar.gz
+            lib_name: omnibuf.dylib
+          - runner: windows-latest
+            os_label: windows-amd64
+            ext: zip
+            lib_name: omnibuf.dll
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install SQLite headers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y sqlite3 libsqlite3-dev xxd
+
+      - name: Install SQLite headers (macOS)
+        if: runner.os == 'macOS'
+        run: brew install sqlite
+
+      - name: Download SQLite amalgamation header (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path sqlite-inc | Out-Null
+          Invoke-WebRequest -Uri "https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip" -OutFile sqlite.zip
+          Expand-Archive sqlite.zip -DestinationPath sqlite-tmp
+          Copy-Item sqlite-tmp\sqlite-amalgamation-*\sqlite3.h sqlite-inc\
+          Copy-Item sqlite-tmp\sqlite-amalgamation-*\sqlite3ext.h sqlite-inc\
+
+      - name: Configure and build extension
+        shell: bash
+        run: |
+          EXTRA_ARGS=""
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            EXTRA_ARGS="-DSQLITE3_INCLUDE_DIR=$PWD/sqlite-inc"
+          fi
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNIBUF_SQLITE_BUILD_TESTS=ON $EXTRA_ARGS
+          cmake --build build --config Release -j
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Run SQL E2E tests (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./tests/sql_e2e_test.sh build
+
+      - name: Package archive
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          STAGE="dist/omnibuf-sqlite-${VERSION}-${{ matrix.os_label }}"
+          mkdir -p "$STAGE"
+          LIB_PATH=$(find build -name "${{ matrix.lib_name }}" | head -n 1)
+          cp "$LIB_PATH" "$STAGE/${{ matrix.lib_name }}"
+          cp LICENSE README.md "$STAGE/"
+          if [[ "${{ matrix.ext }}" == "zip" ]]; then
+            python3 -c '
+          import os, shutil
+          shutil.make_archive("dist/omnibuf-sqlite-${{ matrix.os_label }}", "zip", "dist", os.path.basename("'"$STAGE"'"))
+          '
+          else
+            tar -C dist -czf "dist/omnibuf-sqlite-${{ matrix.os_label }}.tar.gz" "$(basename "$STAGE")"
+          fi
+          rm -rf "$STAGE"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sqlite-dist-${{ matrix.os_label }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: sqlite-dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          (cd dist && sha256sum omnibuf-sqlite-* > checksums.txt)
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" -R omnibuf/omnibuf-sqlite >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber -R omnibuf/omnibuf-sqlite
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes -R omnibuf/omnibuf-sqlite
+          fi

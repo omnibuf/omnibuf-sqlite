@@ -1,0 +1,34 @@
+{
+  "meta": {
+    "rows": 100000,
+    "runs": 5,
+    "sqlite_version": "3.55.0 2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985 (64-bit)",
+    "platform": "darwin-arm64",
+    "extension_bytes": 415408
+  },
+  "storage": {
+    "omnibuf_raw": {
+      "db_bytes": 11407360,
+      "avg_payload_bytes": 102.14
+    },
+    "omnibuf_field0": {
+      "db_bytes": 27385856,
+      "avg_payload_bytes": 250.14
+    },
+    "sqlite_json": {
+      "db_bytes": 26873856,
+      "avg_payload_bytes": 245.31
+    },
+    "sqlite_jsonb": {
+      "db_bytes": 21622784,
+      "avg_payload_bytes": 198.81
+    }
+  },
+  "queries_median_ms": {
+    "omnibuf_get_text_dot_path": 25.28,
+    "omnibuf_get_text_variadic_int": 25.84,
+    "omnibuf_get_text_field0_name": 137.35,
+    "sqlite_json_extract": 91.22,
+    "sqlite_jsonb_extract": 33.52
+  }
+}
