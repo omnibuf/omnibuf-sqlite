@@ -14,7 +14,7 @@ concurrency:
 jobs:
   ci:
     name: C++20 Build & SQLite Integration Tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       CXX: clang++
     steps:
