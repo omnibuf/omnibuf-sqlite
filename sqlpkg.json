@@ -1,7 +1,7 @@
 {
   "owner": "omnibuf",
   "name": "omnibuf-sqlite",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "homepage": "https://omnibuf.com/tooling/databases",
   "repository": "https://github.com/omnibuf/omnibuf-sqlite",
   "authors": ["OmniBuf Contributors"],

@@ -452,6 +452,763 @@ struct ResolvedParent {
   return out;
 }
 
+// ============================================================================
+// Ultra-fast zero-allocation wire walker & Field #0 path cache
+// ============================================================================
+
+inline constexpr size_t kMaxPathDepth = static_cast<size_t>(omnibuf::MAX_CONTAINER_DEPTH) + 1u;
+
+enum class FastLocateStatus : uint8_t {
+  Found = 0,
+  NotFound = 1,
+  NeedSlowPath = 2,
+  Corrupt = 3,
+};
+
+struct FastLeafResult {
+  const uint8_t* ptr = nullptr;  // for wt >= 10: body ptr; for scalars: value ptr
+  uint64_t len_and_meta = 0;     // bits 0..55: len, bits 56..59: wire_type, bits 60..63: status
+
+  static constexpr FastLeafResult make(const uint8_t* p,
+                                       size_t l,
+                                       uint8_t wt,
+                                       FastLocateStatus st) noexcept {
+    return {p, (static_cast<uint64_t>(l) & 0x00FFFFFFFFFFFFFFULL) |
+                   (static_cast<uint64_t>(wt & 0x0Fu) << 56) |
+                   (static_cast<uint64_t>(static_cast<uint8_t>(st)) << 60)};
+  }
+
+  static constexpr FastLeafResult from_status(FastLocateStatus st) noexcept {
+    return {nullptr, static_cast<uint64_t>(static_cast<uint8_t>(st)) << 60};
+  }
+
+  [[nodiscard]] constexpr size_t len() const noexcept {
+    return static_cast<size_t>(len_and_meta & 0x00FFFFFFFFFFFFFFULL);
+  }
+  [[nodiscard]] constexpr uint8_t wire_type() const noexcept {
+    return static_cast<uint8_t>((len_and_meta >> 56) & 0x0Fu);
+  }
+  [[nodiscard]] constexpr FastLocateStatus status() const noexcept {
+    return static_cast<FastLocateStatus>(len_and_meta >> 60);
+  }
+};
+static_assert(sizeof(FastLeafResult) == 16, "FastLeafResult must fit in 2 registers");
+
+namespace fast {
+
+struct SlowTagResult {
+  const uint8_t* next_p;  // nullptr on corrupt
+  uint64_t tag;           // (fnum << 4) | wt
+};
+
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline SlowTagResult decode_tag_inline(
+    const uint8_t* p,
+    const uint8_t* end) noexcept {
+  const uint8_t b0 = *p;
+  if ((b0 & 1u) != 0u) {
+    return {p + 1, static_cast<uint64_t>(b0 >> 1)};
+  }
+  if ((b0 & 4u) != 0u) {
+    if (static_cast<size_t>(end - p) < 4u) return {nullptr, 0};
+    return {p + 4, static_cast<uint64_t>(omnibuf::read_u32_le(p) >> 3)};
+  }
+  if (b0 == 0u) {
+    if (static_cast<size_t>(end - p) < 9u) return {nullptr, 0};
+    const uint64_t tag = omnibuf::read_u64_le(p + 1);
+    if ((tag >> 4) > omnibuf::MAX_FIELD_NUMBER) return {nullptr, 0};
+    return {p + 9, tag};
+  }
+  return {nullptr, 0};
+}
+
+struct SliceSpan {
+  const uint8_t* body;  // nullptr on corrupt
+  size_t len;           // next cursor is body + len
+};
+
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline SliceSpan read_len_slice_inline(
+    const uint8_t* p,
+    const uint8_t* end) noexcept {
+  if (p >= end) return {nullptr, 0};
+  const uint8_t b0 = *p;
+  size_t len = 0;
+  if ((b0 & 1u) != 0u) {
+    len = static_cast<size_t>(b0 >> 1);
+    ++p;
+  } else if ((b0 & 4u) != 0u) {
+    if (static_cast<size_t>(end - p) < 4u) return {nullptr, 0};
+    len = static_cast<size_t>(omnibuf::read_u32_le(p) >> 3);
+    p += 4;
+  } else if (b0 == 0u) {
+    if (static_cast<size_t>(end - p) < 9u) return {nullptr, 0};
+    const uint64_t v = omnibuf::read_u64_le(p + 1);
+    p += 9;
+    if (v > static_cast<uint64_t>(end - p)) return {nullptr, 0};
+    return {p, static_cast<size_t>(v)};
+  } else {
+    return {nullptr, 0};
+  }
+  if (len > static_cast<size_t>(end - p)) return {nullptr, 0};
+  return {p, len};
+}
+
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline SliceSpan fast_read_len_slice(
+    const uint8_t* p,
+    const uint8_t* end) noexcept {
+  const size_t rem = static_cast<size_t>(end - p);
+  if (rem >= 2u) [[likely]] {
+    // Unconditional 2-byte load (safe since rem >= 2) enables branchless 1B/2B csel decode.
+    const uint32_t raw16 = omnibuf::read_u16_le(p);
+    if ((raw16 & 3u) != 0u) [[likely]] {
+      const uint32_t is1 = raw16 & 1u;
+      const size_t len =
+          is1 ? static_cast<size_t>((raw16 & 0xFFu) >> 1) : static_cast<size_t>(raw16 >> 2);
+      const size_t hdr = 2u - is1;
+      if (len > rem - hdr) [[unlikely]] return {nullptr, 0};
+      return {p + hdr, len};
+    }
+  }
+  return read_len_slice_inline(p, end);
+}
+
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline uint64_t decode_varint_exact(const uint8_t* p,
+                                                                        size_t w) noexcept {
+  if (w == 1u) return static_cast<uint64_t>(*p >> 1);
+  if (w == 2u) return static_cast<uint64_t>(omnibuf::read_u16_le(p) >> 2);
+  if (w == 4u) return static_cast<uint64_t>(omnibuf::read_u32_le(p) >> 3);
+  return omnibuf::read_u64_le(p + 1);
+}
+
+// Fast inline byte-equality check (avoids PLT/libc memcmp call overhead on cached Field #0 hits).
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline bool bytes_equal_fast(const uint8_t* a,
+                                                                 const uint8_t* b,
+                                                                 size_t n) noexcept {
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_NEON)
+  if (n >= 64u) [[likely]] {
+    size_t i = 0;
+    while (i + 64u <= n) {
+      const uint8x16_t d0 = veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i));
+      const uint8x16_t d1 = veorq_u8(vld1q_u8(a + i + 16), vld1q_u8(b + i + 16));
+      const uint8x16_t d2 = veorq_u8(vld1q_u8(a + i + 32), vld1q_u8(b + i + 32));
+      const uint8x16_t d3 = veorq_u8(vld1q_u8(a + i + 48), vld1q_u8(b + i + 48));
+      const uint8x16_t acc = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+      if (vmaxvq_u8(acc) != 0u) [[unlikely]] return false;
+      i += 64u;
+    }
+    // Overlapping tail comparison for the final 64 bytes (safe since n >= 64).
+    const size_t t = n - 64u;
+    const uint8x16_t d0 = veorq_u8(vld1q_u8(a + t), vld1q_u8(b + t));
+    const uint8x16_t d1 = veorq_u8(vld1q_u8(a + t + 16), vld1q_u8(b + t + 16));
+    const uint8x16_t d2 = veorq_u8(vld1q_u8(a + t + 32), vld1q_u8(b + t + 32));
+    const uint8x16_t d3 = veorq_u8(vld1q_u8(a + t + 48), vld1q_u8(b + t + 48));
+    return vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) == 0u;
+  }
+  if (n >= 16u) {
+    size_t i = 0;
+    while (i + 16u <= n) {
+      if (vmaxvq_u8(veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i))) != 0u) return false;
+      i += 16u;
+    }
+    const size_t t = n - 16u;
+    return vmaxvq_u8(veorq_u8(vld1q_u8(a + t), vld1q_u8(b + t))) == 0u;
+  }
+#endif
+  return std::memcmp(a, b, n) == 0;
+}
+
+// Tight zero-alloc, true leaf-function, register-resident numeric wire walker over raw bytes.
+// - RejectField0 = true: starts level 0 at level0_start (skipping already-matched leading Field #0)
+//   and returns NeedSlowPath if any additional Field #0 appears at any traversed level.
+// - LeafMergeSubmsg = true: returns NeedSlowPath if the leaf target has split WireSubMsg segments.
+template <bool RejectField0, bool LeafMergeSubmsg = false>
+[[nodiscard]] inline FastLeafResult fast_locate_numeric_leaf(const uint8_t* data,
+                                                             size_t data_len,
+                                                             size_t level0_start,
+                                                             const uint32_t* ids,
+                                                             size_t depth) noexcept {
+  const uint8_t* cur_end = data + data_len;
+  const uint8_t* p = data + level0_start;
+
+  // Traverse parent submessage levels: 0 .. depth - 2
+  for (size_t lvl = 0; lvl + 1u < depth; ++lvl) {
+    const uint32_t target = ids[lvl];
+    const uint8_t* sub_ptr = nullptr;
+    size_t sub_len = 0;
+    uint32_t sub_count = 0;
+
+    while (p < cur_end) {
+      uint32_t fnum = 0;
+      uint8_t wt = 0;
+      if (static_cast<size_t>(cur_end - p) >= 2u) [[likely]] {
+        const uint32_t raw16 = omnibuf::read_u16_le(p);
+        if ((raw16 & 3u) != 0u) [[likely]] {
+          const uint32_t is1 = raw16 & 1u;
+          const uint32_t tag = is1 ? ((raw16 & 0xFFu) >> 1) : (raw16 >> 2);
+          fnum = tag >> 4;
+          wt = static_cast<uint8_t>(tag & 0x0Fu);
+          p += 2u - is1;
+        } else {
+          const auto st = decode_tag_inline(p, cur_end);
+          if (st.next_p == nullptr) [[unlikely]] {
+            return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+          }
+          p = st.next_p;
+          fnum = static_cast<uint32_t>(st.tag >> 4);
+          wt = static_cast<uint8_t>(st.tag & 0x0Fu);
+        }
+      } else {
+        const auto st = decode_tag_inline(p, cur_end);
+        if (st.next_p == nullptr) [[unlikely]] {
+          return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+        }
+        p = st.next_p;
+        fnum = static_cast<uint32_t>(st.tag >> 4);
+        wt = static_cast<uint8_t>(st.tag & 0x0Fu);
+      }
+
+      if (fnum == 0u) [[unlikely]] {
+        if constexpr (RejectField0) {
+          return FastLeafResult::from_status(FastLocateStatus::NeedSlowPath);
+        } else {
+          if (wt != omnibuf::WireSubMsg) [[unlikely]] {
+            return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+          }
+        }
+      }
+
+      if (wt >= 10u) {
+        const auto sl = fast_read_len_slice(p, cur_end);
+        if (sl.body == nullptr) [[unlikely]] {
+          return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+        }
+        p = sl.body + sl.len;
+        if (fnum == target) [[unlikely]] {
+          if (wt == omnibuf::WireSubMsg) [[likely]] {
+            if (sub_count != 0u) [[unlikely]] {
+              return FastLeafResult::from_status(FastLocateStatus::NeedSlowPath);
+            }
+            sub_ptr = sl.body;
+            sub_len = sl.len;
+            sub_count = 1u;
+          } else {
+            sub_count = 0u;
+          }
+        }
+      } else {
+        if (fnum == target) [[unlikely]] sub_count = 0u;
+        size_t sz = 0;
+        if (p < cur_end) [[likely]] {
+          const uint8_t vb = *p;
+          const uint32_t vw =
+              static_cast<uint32_t>((0x0102010401020109ULL >> ((vb & 7u) * 8u)) & 0xFFu);
+          const bool bad_varint = (wt <= 1u) && (vw == 9u) && (vb != 0u);
+          const uint32_t fw = (wt < 4u) ? 0u : (4u << (wt & 1u));
+          sz = (wt <= 1u) ? vw : fw;
+          if (bad_varint || static_cast<size_t>(cur_end - p) < sz) [[unlikely]] {
+            return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+          }
+        } else {
+          if (wt != omnibuf::WireBoolFalse && wt != omnibuf::WireBoolTrue) [[unlikely]] {
+            return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+          }
+        }
+        p += sz;
+      }
+    }
+
+    if (sub_count == 0u) {
+      return FastLeafResult::from_status(FastLocateStatus::NotFound);
+    }
+    p = sub_ptr;
+    cur_end = sub_ptr + sub_len;
+  }
+
+  // Final leaf level: depth - 1
+  const uint32_t target = ids[depth - 1u];
+  const uint8_t* found_ptr = nullptr;
+  size_t found_len = 0;
+  uint8_t found_wt = 0;
+  bool found = false;
+
+  while (p < cur_end) {
+    uint32_t fnum = 0;
+    uint8_t wt = 0;
+    if (static_cast<size_t>(cur_end - p) >= 2u) [[likely]] {
+      const uint32_t raw16 = omnibuf::read_u16_le(p);
+      if ((raw16 & 3u) != 0u) [[likely]] {
+        const uint32_t is1 = raw16 & 1u;
+        const uint32_t tag = is1 ? ((raw16 & 0xFFu) >> 1) : (raw16 >> 2);
+        fnum = tag >> 4;
+        wt = static_cast<uint8_t>(tag & 0x0Fu);
+        p += 2u - is1;
+      } else {
+        const auto st = decode_tag_inline(p, cur_end);
+        if (st.next_p == nullptr) [[unlikely]] {
+          return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+        }
+        p = st.next_p;
+        fnum = static_cast<uint32_t>(st.tag >> 4);
+        wt = static_cast<uint8_t>(st.tag & 0x0Fu);
+      }
+    } else {
+      const auto st = decode_tag_inline(p, cur_end);
+      if (st.next_p == nullptr) [[unlikely]] {
+        return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+      }
+      p = st.next_p;
+      fnum = static_cast<uint32_t>(st.tag >> 4);
+      wt = static_cast<uint8_t>(st.tag & 0x0Fu);
+    }
+
+    if (fnum == 0u) [[unlikely]] {
+      if constexpr (RejectField0) {
+        return FastLeafResult::from_status(FastLocateStatus::NeedSlowPath);
+      } else {
+        if (wt != omnibuf::WireSubMsg) [[unlikely]] {
+          return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+        }
+      }
+    }
+
+    if (wt >= 10u) {
+      const auto sl = fast_read_len_slice(p, cur_end);
+      if (sl.body == nullptr) [[unlikely]] {
+        return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+      }
+      p = sl.body + sl.len;
+      if (fnum == target) [[unlikely]] {
+        if constexpr (LeafMergeSubmsg) {
+          if (wt == omnibuf::WireSubMsg && found && found_wt == omnibuf::WireSubMsg) [[unlikely]] {
+            return FastLeafResult::from_status(FastLocateStatus::NeedSlowPath);
+          }
+        }
+        found_ptr = sl.body;
+        found_len = sl.len;
+        found_wt = wt;
+        found = true;
+      }
+    } else {
+      size_t sz = 0;
+      if (p < cur_end) [[likely]] {
+        const uint8_t vb = *p;
+        const uint32_t vw =
+            static_cast<uint32_t>((0x0102010401020109ULL >> ((vb & 7u) * 8u)) & 0xFFu);
+        const bool bad_varint = (wt <= 1u) && (vw == 9u) && (vb != 0u);
+        const uint32_t fw = (wt < 4u) ? 0u : (4u << (wt & 1u));
+        sz = (wt <= 1u) ? vw : fw;
+        if (bad_varint || static_cast<size_t>(cur_end - p) < sz) [[unlikely]] {
+          return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+        }
+      } else {
+        if (wt != omnibuf::WireBoolFalse && wt != omnibuf::WireBoolTrue) [[unlikely]] {
+          return FastLeafResult::from_status(FastLocateStatus::Corrupt);
+        }
+      }
+      if (fnum == target) [[unlikely]] {
+        found_ptr = p;
+        found_len = sz;
+        found_wt = wt;
+        found = true;
+      }
+      p += sz;
+    }
+  }
+
+  if (!found) {
+    return FastLeafResult::from_status(FastLocateStatus::NotFound);
+  }
+  return FastLeafResult::make(found_ptr, found_len, found_wt, FastLocateStatus::Found);
+}
+
+// Resolves a named/hybrid path directly over a raw Field #0 SchemaMeta wire slice with zero heap
+// allocations on normal schemas (falling back to full SchemaMeta decode only if duplicate keys or
+// multiple Field #2/#3 blocks occur within a single SchemaMeta level).
+inline void resolve_path_in_raw_field0(std::span<const uint8_t> f0_body,
+                                       std::span<const PathStep> steps,
+                                       uint32_t* out_ids,
+                                       bool& out_resolved,
+                                       bool& out_corrupt) {
+  out_resolved = false;
+  out_corrupt = false;
+  omnibuf::DecodeState state{};
+  auto valid = omnibuf::validate_field0_slice(f0_body, 1, state);
+  if (!valid) {
+    out_corrupt = true;
+    return;
+  }
+
+  bool need_full_decode = false;
+  std::span<const uint8_t> cur_meta = f0_body;
+
+  for (size_t i = 0; i < steps.size(); ++i) {
+    uint32_t fnum = 0;
+    if (steps[i].is_numeric) {
+      fnum = steps[i].field_num;
+    } else {
+      const std::string_view target_name = steps[i].name;
+      const auto explicit_num = parse_explicit_field_name(target_name, false);
+      uint32_t best_fnum = std::numeric_limits<uint32_t>::max();
+      bool explicit_shadowed = false;
+      size_t f2_blocks = 0;
+
+      const uint8_t* p = cur_meta.data();
+      const uint8_t* end = p + cur_meta.size();
+      while (p < end) {
+        uint32_t mfnum = 0;
+        uint8_t mwt = 0;
+        if (static_cast<size_t>(end - p) >= 2u && (*p & 3u) != 0u) {
+          const uint32_t raw16 = omnibuf::read_u16_le(p);
+          const uint32_t is1 = raw16 & 1u;
+          const uint32_t tag = is1 ? ((raw16 & 0xFFu) >> 1) : (raw16 >> 2);
+          mfnum = tag >> 4;
+          mwt = static_cast<uint8_t>(tag & 0x0Fu);
+          p += 2u - is1;
+        } else {
+          const auto st = decode_tag_inline(p, end);
+          if (st.next_p == nullptr) {
+            out_corrupt = true;
+            return;
+          }
+          p = st.next_p;
+          mfnum = static_cast<uint32_t>(st.tag >> 4);
+          mwt = static_cast<uint8_t>(st.tag & 0x0Fu);
+        }
+        if (mfnum == 2u) {
+          ++f2_blocks;
+          if (f2_blocks > 1u) {
+            need_full_decode = true;
+            break;
+          }
+          const auto msl = fast_read_len_slice(p, end);
+          if (msl.body == nullptr || msl.len < 3u) {
+            out_corrupt = true;
+            return;
+          }
+          p = msl.body + msl.len;
+          const auto hdr = omnibuf::parse_map_header({msl.body, msl.len});
+          if (!hdr.ok) {
+            out_corrupt = true;
+            return;
+          }
+          const uint8_t* mp = msl.body + hdr.pos;
+          const uint8_t* mend = msl.body + msl.len;
+          uint32_t prev_k = 0;
+          for (size_t e = 0; e < hdr.count; ++e) {
+            uint64_t k64 = 0;
+            size_t mpos = static_cast<size_t>(mp - msl.body);
+            if (!omnibuf::read_varint_fast(msl.body, msl.len, mpos, k64)) {
+              out_corrupt = true;
+              return;
+            }
+            mp = msl.body + mpos;
+            const uint32_t k = static_cast<uint32_t>(k64);
+            if (k <= prev_k) {
+              need_full_decode = true;
+              break;
+            }
+            prev_k = k;
+            const auto ssl = fast_read_len_slice(mp, mend);
+            if (ssl.body == nullptr) {
+              out_corrupt = true;
+              return;
+            }
+            mp = ssl.body + ssl.len;
+            const std::string_view fname(reinterpret_cast<const char*>(ssl.body), ssl.len);
+            if (fname == target_name && k < best_fnum) {
+              best_fnum = k;
+            }
+            if (explicit_num.has_value() && k == *explicit_num) {
+              explicit_shadowed = true;
+            }
+          }
+          if (need_full_decode) break;
+        } else {
+          const auto sk = omnibuf::fast_skip_value(cur_meta, static_cast<size_t>(p - cur_meta.data()), mwt);
+          if (!sk.ok) {
+            out_corrupt = true;
+            return;
+          }
+          p = cur_meta.data() + sk.next_pos;
+        }
+      }
+      if (need_full_decode) break;
+
+      if (best_fnum != std::numeric_limits<uint32_t>::max()) {
+        fnum = best_fnum;
+      } else if (explicit_num.has_value() && !explicit_shadowed) {
+        fnum = *explicit_num;
+      } else {
+        out_resolved = false;
+        return;
+      }
+    }
+
+    out_ids[i] = fnum;
+
+    if (i + 1u < steps.size() && !cur_meta.empty()) {
+      std::span<const uint8_t> child_meta{};
+      size_t f3_blocks = 0;
+      const uint8_t* p = cur_meta.data();
+      const uint8_t* end = p + cur_meta.size();
+      while (p < end) {
+        uint32_t mfnum = 0;
+        uint8_t mwt = 0;
+        if (static_cast<size_t>(end - p) >= 2u && (*p & 3u) != 0u) {
+          const uint32_t raw16 = omnibuf::read_u16_le(p);
+          const uint32_t is1 = raw16 & 1u;
+          const uint32_t tag = is1 ? ((raw16 & 0xFFu) >> 1) : (raw16 >> 2);
+          mfnum = tag >> 4;
+          mwt = static_cast<uint8_t>(tag & 0x0Fu);
+          p += 2u - is1;
+        } else {
+          const auto st = decode_tag_inline(p, end);
+          if (st.next_p == nullptr) {
+            out_corrupt = true;
+            return;
+          }
+          p = st.next_p;
+          mfnum = static_cast<uint32_t>(st.tag >> 4);
+          mwt = static_cast<uint8_t>(st.tag & 0x0Fu);
+        }
+        if (mfnum == 3u) {
+          ++f3_blocks;
+          if (f3_blocks > 1u) {
+            need_full_decode = true;
+            break;
+          }
+          const auto msl = fast_read_len_slice(p, end);
+          if (msl.body == nullptr || msl.len < 3u) {
+            out_corrupt = true;
+            return;
+          }
+          p = msl.body + msl.len;
+          const auto hdr = omnibuf::parse_map_header({msl.body, msl.len});
+          if (!hdr.ok) {
+            out_corrupt = true;
+            return;
+          }
+          const uint8_t* mp = msl.body + hdr.pos;
+          const uint8_t* mend = msl.body + msl.len;
+          uint32_t prev_k = 0;
+          for (size_t e = 0; e < hdr.count; ++e) {
+            uint64_t k64 = 0;
+            size_t mpos = static_cast<size_t>(mp - msl.body);
+            if (!omnibuf::read_varint_fast(msl.body, msl.len, mpos, k64)) {
+              out_corrupt = true;
+              return;
+            }
+            mp = msl.body + mpos;
+            const uint32_t k = static_cast<uint32_t>(k64);
+            if (k <= prev_k) {
+              need_full_decode = true;
+              break;
+            }
+            prev_k = k;
+            const auto csl = fast_read_len_slice(mp, mend);
+            if (csl.body == nullptr) {
+              out_corrupt = true;
+              return;
+            }
+            mp = csl.body + csl.len;
+            if (k == fnum) {
+              child_meta = {csl.body, csl.len};
+            }
+          }
+          if (need_full_decode) break;
+        } else {
+          const auto sk = omnibuf::fast_skip_value(cur_meta, static_cast<size_t>(p - cur_meta.data()), mwt);
+          if (!sk.ok) {
+            out_corrupt = true;
+            return;
+          }
+          p = cur_meta.data() + sk.next_pos;
+        }
+      }
+      if (need_full_decode) break;
+      cur_meta = child_meta;
+    }
+  }
+
+  if (!need_full_decode) {
+    out_resolved = true;
+    return;
+  }
+
+  // Fallback for multi-block or duplicate-key SchemaMeta.
+  omnibuf::DecodeState dec_state{};
+  auto meta_res = omnibuf::decode_schema_meta(f0_body, 1, dec_state);
+  if (!meta_res) {
+    out_corrupt = true;
+    return;
+  }
+  auto active = std::make_shared<omnibuf::detail::BlindSchema>();
+  active->local = std::move(meta_res.value());
+  std::shared_ptr<const omnibuf::detail::BlindSchema> cur_schema = std::move(active);
+  for (size_t i = 0; i < steps.size(); ++i) {
+    uint32_t fnum = 0;
+    if (steps[i].is_numeric) {
+      fnum = steps[i].field_num;
+    } else {
+      fnum = detail::resolve_name_in_schema(cur_schema, steps[i].name);
+      if (fnum == 0u) {
+        out_resolved = false;
+        return;
+      }
+    }
+    out_ids[i] = fnum;
+    if (i + 1u < steps.size()) {
+      cur_schema = omnibuf::detail::BlindSchema::child_of(cur_schema, fnum);
+    }
+  }
+  out_resolved = true;
+}
+
+}  // namespace fast
+
+// Per-statement cached path + Field #0 schema-to-numeric-path MRU cache (stored in SQLite auxdata).
+struct Field0CacheSlot {
+  static constexpr size_t kInlineCap = 512;
+  size_t total_len = 0;  // 0 means empty slot; valid Field #0 prefix is always >= 2 bytes
+  const uint8_t* raw_ptr = nullptr;
+  bool resolved_ok = false;
+  uint32_t resolved_ids[kMaxPathDepth]{};
+  std::unique_ptr<uint8_t[]> heap_buf;
+  uint8_t inline_buf[kInlineCap]{};
+
+  void assign(const uint8_t* data,
+              size_t f0_end,
+              const uint32_t* ids,
+              size_t depth,
+              bool ok) {
+    if (f0_end <= kInlineCap) {
+      heap_buf.reset();
+      std::memcpy(inline_buf, data, f0_end);
+      raw_ptr = inline_buf;
+    } else {
+      heap_buf = std::make_unique<uint8_t[]>(f0_end);
+      std::memcpy(heap_buf.get(), data, f0_end);
+      raw_ptr = heap_buf.get();
+    }
+    total_len = f0_end;
+    resolved_ok = ok;
+    if (ok) {
+      std::memcpy(resolved_ids, ids, depth * sizeof(uint32_t));
+    }
+  }
+
+  void move_from(Field0CacheSlot& src, size_t depth) noexcept {
+    total_len = src.total_len;
+    resolved_ok = src.resolved_ok;
+    if (resolved_ok) {
+      std::memcpy(resolved_ids, src.resolved_ids, depth * sizeof(uint32_t));
+    }
+    if (src.heap_buf) {
+      heap_buf = std::move(src.heap_buf);
+      raw_ptr = heap_buf.get();
+    } else if (total_len > 0) {
+      heap_buf.reset();
+      std::memcpy(inline_buf, src.inline_buf, total_len);
+      raw_ptr = inline_buf;
+    } else {
+      heap_buf.reset();
+      raw_ptr = nullptr;
+    }
+    src.total_len = 0;
+    src.raw_ptr = nullptr;
+    src.resolved_ok = false;
+  }
+};
+
+struct Field0Cache {
+  static constexpr size_t kSlots = 4;
+  std::array<Field0CacheSlot, kSlots> slots{};
+};
+
+struct F0LookupResult {
+  const uint32_t* ids = nullptr;
+  size_t f0_end = 0;
+  bool hit_resolved = false;
+  bool corrupt = false;
+};
+
+struct CachedPath {
+  int argc = 0;
+  uint8_t depth = 0;
+  bool all_numeric = true;
+  uint32_t numeric_ids[kMaxPathDepth]{};
+  std::vector<PathStep> steps;
+  std::unique_ptr<Field0Cache> f0_cache;
+
+  void finalize(int call_argc) {
+    argc = call_argc;
+    depth = static_cast<uint8_t>(steps.size());
+    all_numeric = true;
+    for (size_t i = 0; i < steps.size(); ++i) {
+      if (steps[i].is_numeric) {
+        numeric_ids[i] = steps[i].field_num;
+      } else {
+        all_numeric = false;
+      }
+    }
+    if (!all_numeric) {
+      f0_cache = std::make_unique<Field0Cache>();
+    }
+  }
+
+  [[nodiscard]] OMNIBUF_NOINLINE F0LookupResult lookup_f0_slow(const uint8_t* data,
+                                                               const uint8_t* body_ptr,
+                                                               size_t body_len,
+                                                               size_t f0_end) {
+    auto& slots = f0_cache->slots;
+    // Check secondary MRU slots 1..kSlots-1
+    for (size_t k = 1; k < Field0Cache::kSlots; ++k) {
+      if (slots[k].total_len == f0_end && std::memcmp(data, slots[k].raw_ptr, f0_end) == 0) {
+        // Promote slot k to slot 0
+        Field0CacheSlot tmp;
+        tmp.move_from(slots[k], depth);
+        for (size_t j = k; j > 0; --j) {
+          slots[j].move_from(slots[j - 1], depth);
+        }
+        slots[0].move_from(tmp, depth);
+        return {slots[0].resolved_ids, f0_end, slots[0].resolved_ok, false};
+      }
+    }
+
+    // Cache miss: validate and resolve path directly over raw Field #0 bytes
+    uint32_t resolved_ids[kMaxPathDepth]{};
+    bool resolved_ok = false;
+    bool corrupt = false;
+    fast::resolve_path_in_raw_field0({body_ptr, body_len}, steps, resolved_ids, resolved_ok, corrupt);
+    if (corrupt) {
+      return {nullptr, 0, false, true};
+    }
+
+    // Shift MRU slots right and insert new entry at slot 0
+    for (size_t j = Field0Cache::kSlots - 1; j > 0; --j) {
+      slots[j].move_from(slots[j - 1], depth);
+    }
+    slots[0].assign(data, f0_end, resolved_ids, depth, resolved_ok);
+    return {slots[0].resolved_ids, f0_end, resolved_ok, false};
+  }
+
+  [[nodiscard]] OMNIBUF_ALWAYS_INLINE F0LookupResult lookup_f0(const uint8_t* data,
+                                                               size_t len) {
+    if (len < 2u || data[0] != 0x19u) [[unlikely]] {
+      return {nullptr, 0, false, false};
+    }
+    const auto sl = fast::fast_read_len_slice(data + 1, data + len);
+    if (sl.body == nullptr) [[unlikely]] {
+      return {nullptr, 0, false, true};
+    }
+    const size_t f0_end = static_cast<size_t>((sl.body + sl.len) - data);
+    const auto& s0 = f0_cache->slots[0];
+    if (s0.total_len == f0_end && fast::bytes_equal_fast(data, s0.raw_ptr, f0_end)) [[likely]] {
+      return {s0.resolved_ids, f0_end, s0.resolved_ok, false};
+    }
+    return lookup_f0_slow(data, sl.body, sl.len, f0_end);
+  }
+};
+
 // Typed zero-decode extractors
 
 [[nodiscard]] inline omnibuf::Result<std::optional<int64_t>> get_uint_path(

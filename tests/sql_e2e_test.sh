@@ -266,6 +266,25 @@ assert_fails "uint64_overflow" "SELECT omnibuf_get_uint(X'21000000000000000080',
 assert_fails "from_json_array_root" "SELECT omnibuf_from_json('[1,2]');"
 assert_fails "from_json_invalid_syntax" "SELECT omnibuf_from_json('{bad');"
 
+# 8b. Multi-row Field #0 schema cache rotation + dynamic/variadic path safety
+MULTI_SCHEMA_OUT=$(run_sql "
+CREATE TABLE mixed (id INTEGER PRIMARY KEY, p BLOB NOT NULL, step1 INTEGER, step2 INTEGER, dyn_path TEXT);
+INSERT INTO mixed VALUES
+  (1, omnibuf_from_json('{\"a\":1,\"location\":{\"city\":\"FRA\"}}', 1), 2, 1, 'location.city'),
+  (2, omnibuf_from_json('{\"x\":1,\"y\":2,\"location\":{\"region\":\"us\",\"city\":\"IAD\"}}', 1), 3, 2, 'location.city'),
+  (3, omnibuf_from_json('{\"location\":{\"city\":\"SJC\"}}', 1), 1, 1, 'location.city'),
+  (4, omnibuf_from_json('{\"k1\":1,\"k2\":2,\"k3\":3,\"location\":{\"a\":1,\"b\":2,\"city\":\"NRT\"}}', 1), 4, 3, 'location.city'),
+  (5, omnibuf_from_json('{\"z\":9,\"location\":{\"city\":\"SIN\"}}', 1), 2, 1, 'location.city'),
+  (6, omnibuf_from_json('{\"a\":1,\"location\":{\"city\":\"AMS\"}}', 1), 2, 1, '2.1');
+SELECT group_concat(omnibuf_get_text(p, 'location.city'), ','),
+       group_concat(omnibuf_get_text(p, 'location', 'city'), ','),
+       group_concat(omnibuf_get_text(p, step1, step2), ','),
+       group_concat(omnibuf_get_text(p, dyn_path), ','),
+       group_concat(omnibuf_get_text(p, 2, step2), ',')
+FROM (SELECT * FROM mixed ORDER BY id);
+")
+assert_eq "multi_schema_and_dynamic_paths" "$MULTI_SCHEMA_OUT" "FRA,IAD,SJC,NRT,SIN,AMS|FRA,IAD,SJC,NRT,SIN,AMS|FRA,IAD,SJC,NRT,SIN,AMS|FRA,IAD,SJC,NRT,SIN,AMS|FRA,SIN,AMS"
+
 # 9. Interop with /opt/homebrew/bin/omnibuf CLI if installed
 if [[ -x "/opt/homebrew/bin/omnibuf" ]] || command -v omnibuf >/dev/null 2>&1; then
   OMNIBUF_CLI="$(command -v omnibuf || echo /opt/homebrew/bin/omnibuf)"

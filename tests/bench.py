@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark omnibuf-sqlite vs SQLite native json_extract and jsonb_extract on 100k rows."""
+"""1,000,000-row PeerUpdate benchmark: omnibuf-sqlite vs SQLite native json_extract and jsonb_extract."""
 
 import json
 import os
@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build"
-ROWS = int(os.environ.get("OMNIBUF_BENCH_ROWS", "100000"))
+ROWS = int(os.environ.get("OMNIBUF_BENCH_ROWS", "1000000"))
 RUNS = int(os.environ.get("OMNIBUF_BENCH_RUNS", "5"))
 
 
@@ -34,172 +34,279 @@ def find_extension() -> Path:
 
 
 def run_sqlite(sqlite3_bin: str, db_path: str, ext_path: Path, sql: str) -> str:
+    env = {**os.environ, "SQLITE_TMPDIR": str(Path(db_path).parent)}
     res = subprocess.run(
         [sqlite3_bin, "-bail", db_path],
         input=f".load {ext_path}\n{sql}\n",
         text=True,
         capture_output=True,
-        check=True,
+        check=False,
+        env=env,
     )
+    if res.returncode != 0:
+        raise RuntimeError(f"sqlite3 failed (rc={res.returncode}):\n{res.stderr}\n{res.stdout}")
     return res.stdout.strip()
 
 
-def bench_query(sqlite3_bin: str, db_path: str, ext_path: Path, query: str, runs: int) -> tuple[float, str]:
-    # Warmup
-    out = run_sqlite(sqlite3_bin, db_path, ext_path, query)
-    times_ms = []
+def bench_query(
+    sqlite3_bin: str, db_path: str, ext_path: Path, query: str, runs: int
+) -> tuple[float, list[float], str]:
+    env = {**os.environ, "SQLITE_TMPDIR": str(Path(db_path).parent)}
+    script_lines = [
+        f".load {ext_path}",
+        "PRAGMA temp_store = MEMORY;",
+        query,  # warmup
+        ".timer on",
+    ]
     for _ in range(runs):
-        t0 = time.perf_counter()
-        out = run_sqlite(sqlite3_bin, db_path, ext_path, query)
-        times_ms.append((time.perf_counter() - t0) * 1000.0)
-    times_ms.sort()
-    median_ms = times_ms[len(times_ms) // 2]
-    return median_ms, out
+        script_lines.append(query)
+    res = subprocess.run(
+        [sqlite3_bin, "-bail", db_path],
+        input="\n".join(script_lines) + "\n",
+        text=True,
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"sqlite3 failed (rc={res.returncode}):\n{res.stderr}\n{res.stdout}")
+    times_ms: list[float] = []
+    out_lines: list[str] = []
+    for line in (res.stdout + "\n" + res.stderr).splitlines():
+        if line.startswith("Run Time: real "):
+            parts = line.split()
+            times_ms.append(round(float(parts[3]) * 1000.0, 2))
+        elif line.strip():
+            out_lines.append(line.strip())
+    if len(times_ms) != runs:
+        raise RuntimeError(f"Expected {runs} timer lines, got {len(times_ms)}:\n{res.stdout}\n{res.stderr}")
+    sorted_t = sorted(times_ms)
+    median_ms = sorted_t[len(sorted_t) // 2]
+    # Collect the last query's output (lines after the last warmup/run boundary)
+    per_run = len(out_lines) // (runs + 1)
+    last_out = "\n".join(out_lines[-per_run:]) if per_run > 0 else ""
+    return median_ms, times_ms, last_out
+
+
+def build_peer_update_templates() -> list[tuple[int, str, str]]:
+    """Build 10 canonical 11-field PeerUpdate templates (numeric keys + named keys)."""
+    cities = [
+        ("FRA", "eu-central-1", "FRA-Equinix-FR5", 50.1109, 8.6821),
+        ("IAD", "us-east-1", "IAD-Equinix-DC11", 38.9531, -77.4565),
+        ("SJC", "us-west-1", "SJC-CoreSite-SV5", 37.3639, -121.9289),
+        ("NRT", "ap-northeast-1", "NRT-Equinix-TY2", 35.7720, 140.3929),
+        ("SIN", "ap-southeast-1", "SIN-Equinix-SG3", 1.3644, 103.9915),
+        ("AMS", "eu-west-1", "AMS-NIKHEF-AM7", 52.3105, 4.7683),
+        ("LHR", "eu-west-2", "LHR-Telehouse-THN", 51.4700, -0.4543),
+        ("SYD", "ap-southeast-2", "SYD-Equinix-SY4", -33.9399, 151.1753),
+        ("GRU", "sa-east-1", "GRU-Equinix-SP4", -23.4356, -46.4731),
+        ("ORD", "us-central-1", "ORD-Equinix-CH4", 41.9742, -87.9073),
+    ]
+    out: list[tuple[int, str, str]] = []
+    for idx, (city, region, dc, lat, lon) in enumerate(cities):
+        c_low = city.lower()
+        named = {
+            "asn": 64512 + idx,
+            "router_id": f"edge-rtr-{c_low}01.core.backbone.net",
+            "active": True,
+            "uptime_sec": 1849203 + idx * 1000,
+            "rssi_dbm": -62 - idx,
+            "cpu_load": 0.42875,
+            "tags": ["tier1", "ebgp", region, f"ixp-{c_low}"],
+            "prefixes": [167772160, 172032000, 3232235520, 2886729728, 134744072, 134743040],
+            "location": {
+                "region": region,
+                "datacenter": dc,
+                "city": city,
+                "rack": 42,
+                "latitude": lat,
+                "longitude": lon,
+            },
+            "neighbors": [
+                {
+                    "peer_asn": 3356,
+                    "router": f"ae0.{c_low}1.level3.net",
+                    "latency_us": 850,
+                    "established": True,
+                },
+                {
+                    "peer_asn": 1299,
+                    "router": "ffm-b5-link.telia.net",
+                    "latency_us": 920,
+                    "established": True,
+                },
+                {
+                    "peer_asn": 174,
+                    "router": "be2040.ccr41.atlas.cogentco.com",
+                    "latency_us": 1120,
+                    "established": True,
+                },
+                {
+                    "peer_asn": 2914,
+                    "router": "ae-12.r24.de.bb.gin.ntt.net",
+                    "latency_us": 980,
+                    "established": False,
+                },
+            ],
+            "sequence": 9876543210 + idx,
+        }
+        numeric = {
+            "field_1": named["asn"],
+            "field_2": named["router_id"],
+            "field_3": named["active"],
+            "field_4": named["uptime_sec"],
+            "field_5": named["rssi_dbm"],
+            "field_6": named["cpu_load"],
+            "field_7": named["tags"],
+            "field_8": named["prefixes"],
+            "field_9": {
+                "field_1": region,
+                "field_2": dc,
+                "field_3": city,
+                "field_4": 42,
+                "field_5": lat,
+                "field_6": lon,
+            },
+            "field_10": [
+                {
+                    "field_1": n["peer_asn"],
+                    "field_2": n["router"],
+                    "field_3": n["latency_us"],
+                    "field_4": n["established"],
+                }
+                for n in named["neighbors"]
+            ],
+            "field_11": named["sequence"],
+        }
+        out.append(
+            (
+                idx,
+                json.dumps(numeric, separators=(",", ":")),
+                json.dumps(named, separators=(",", ":")),
+            )
+        )
+    return out
+
+
+def sql_quote(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
 
 
 def main() -> None:
     sqlite3_bin = find_sqlite3()
     ext_path = find_extension()
     sqlite_ver = subprocess.check_output([sqlite3_bin, "--version"], text=True).strip()
+    templates = build_peer_update_templates()
 
-    with tempfile.TemporaryDirectory(prefix="omnibuf_sqlite_bench_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="omnibuf_sqlite_bench_", dir="/tmp") as tmpdir:
         tmp = Path(tmpdir)
         db_obuf_raw = str(tmp / "obuf_raw.db")
         db_obuf_f0 = str(tmp / "obuf_f0.db")
         db_json = str(tmp / "json.db")
         db_jsonb = str(tmp / "jsonb.db")
 
-        # Realistic PeerUpdate-like payload with nested field #9 -> field #3 (location.city)
-        # Cities cycle across 10 POPs so 'FRA' matches 10% of rows (10,000 rows).
-        cities = ["FRA", "NYC", "SJC", "LHR", "NRT", "SIN", "AMS", "SYD", "ORD", "DFW"]
-        case_city = "CASE (x % 10) " + " ".join(
-            f"WHEN {i} THEN '{c}'" for i, c in enumerate(cities)
-        ) + " END"
+        def populate(db_path: str, col_type: str, expr_fn) -> None:
+            values_sql = ",\n".join(
+                f"({idx}, {expr_fn(num_json, named_json)})"
+                for idx, num_json, named_json in templates
+            )
+            sql = f"""
+            PRAGMA journal_mode = OFF;
+            PRAGMA synchronous = OFF;
+            PRAGMA temp_store = MEMORY;
+            CREATE TEMP TABLE templates (idx INTEGER PRIMARY KEY, payload {col_type} NOT NULL);
+            INSERT INTO templates(idx, payload) VALUES
+            {values_sql};
+            CREATE TABLE events (id INTEGER PRIMARY KEY, payload {col_type} NOT NULL);
+            WITH RECURSIVE cnt(x) AS (
+              SELECT 1
+              UNION ALL
+              SELECT x + 1 FROM cnt WHERE x < {ROWS}
+            )
+            INSERT INTO events(id, payload)
+            SELECT cnt.x, t.payload
+            FROM cnt
+            JOIN templates t ON t.idx = (cnt.x % 10);
+            DROP TABLE templates;
+            """
+            run_sqlite(sqlite3_bin, db_path, ext_path, sql)
 
-        payload_json_expr = (
-            "'{\"field_1\":' || (64500 + (x % 100)) || "
-            "',\"field_2\":\"edge-rtr-' || printf('%06d', x) || '\"' || "
-            "',\"field_3\":' || (1700000000 + x) || "
-            "',\"field_4\":' || (-40 - (x % 50)) || "
-            "',\"field_5\":' || (CASE WHEN x % 2 = 0 THEN 'true' ELSE 'false' END) || "
-            "',\"field_6\":' || printf('%.2f', 1.25 + (x % 100) * 0.1) || "
-            "',\"field_7\":[\"backbone\",\"ipv6\",\"bgp\"]' || "
-            "',\"field_8\":{\"region\":\"global\",\"tier\":1,\"asn\":' || (64500 + (x % 100)) || '}' || "
-            "',\"field_9\":{\"field_1\":\"pop-' || (x % 10) || '\",\"field_2\":' || (x % 360) || ',\"field_3\":\"' || (" + case_city + ") || '\"}}'"
-        )
-
-        named_json_expr = (
-            "'{\"asn\":' || (64500 + (x % 100)) || "
-            "',\"router_id\":\"edge-rtr-' || printf('%06d', x) || '\"' || "
-            "',\"timestamp\":' || (1700000000 + x) || "
-            "',\"rssi_dbm\":' || (-40 - (x % 50)) || "
-            "',\"active\":' || (CASE WHEN x % 2 = 0 THEN 'true' ELSE 'false' END) || "
-            "',\"latency_ms\":' || printf('%.2f', 1.25 + (x % 100) * 0.1) || "
-            "',\"tags\":[\"backbone\",\"ipv6\",\"bgp\"]' || "
-            "',\"meta\":{\"region\":\"global\",\"tier\":1,\"asn\":' || (64500 + (x % 100)) || '}' || "
-            "',\"location\":{\"pop\":\"pop-' || (x % 10) || '\",\"rack\":' || (x % 360) || ',\"city\":\"' || (" + case_city + ") || '\"}}'"
-        )
-
-        populate_template = """
-        PRAGMA journal_mode = OFF;
-        PRAGMA synchronous = OFF;
-        CREATE TABLE events (id INTEGER PRIMARY KEY, payload {col_type} NOT NULL);
-        WITH RECURSIVE cnt(x) AS (
-          SELECT 1
-          UNION ALL
-          SELECT x + 1 FROM cnt WHERE x < {rows}
-        )
-        INSERT INTO events(id, payload)
-        SELECT x, {expr} FROM cnt;
-        VACUUM;
-        """
-
-        print(f"Populating {ROWS:,} rows across 4 databases...")
-        run_sqlite(
-            sqlite3_bin,
+        print(f"Populating {ROWS:,} canonical 11-field PeerUpdate rows across 4 SQLite databases...")
+        t_pop = time.perf_counter()
+        populate(
             db_obuf_raw,
-            ext_path,
-            populate_template.format(
-                col_type="BLOB",
-                rows=ROWS,
-                expr=f"omnibuf_from_json({payload_json_expr}, 0)",
-            ),
+            "BLOB",
+            lambda num_j, _named_j: f"omnibuf_from_json({sql_quote(num_j)}, 0)",
         )
-        run_sqlite(
-            sqlite3_bin,
+        populate(
             db_obuf_f0,
-            ext_path,
-            populate_template.format(
-                col_type="BLOB",
-                rows=ROWS,
-                expr=f"omnibuf_from_json({named_json_expr}, 1)",
-            ),
+            "BLOB",
+            lambda _num_j, named_j: f"omnibuf_from_json({sql_quote(named_j)}, 1)",
         )
-        run_sqlite(
-            sqlite3_bin,
+        populate(
             db_json,
-            ext_path,
-            populate_template.format(
-                col_type="TEXT",
-                rows=ROWS,
-                expr=named_json_expr,
-            ),
+            "TEXT",
+            lambda _num_j, named_j: sql_quote(named_j),
         )
-        run_sqlite(
-            sqlite3_bin,
+        populate(
             db_jsonb,
-            ext_path,
-            populate_template.format(
-                col_type="BLOB",
-                rows=ROWS,
-                expr=f"jsonb({named_json_expr})",
-            ),
+            "BLOB",
+            lambda _num_j, named_j: f"jsonb({sql_quote(named_j)})",
         )
+        print(f"Populated in {time.perf_counter() - t_pop:.2f}s")
 
         size_obuf_raw = os.path.getsize(db_obuf_raw)
         size_obuf_f0 = os.path.getsize(db_obuf_f0)
         size_json = os.path.getsize(db_json)
         size_jsonb = os.path.getsize(db_jsonb)
 
-        avg_bytes_obuf_raw = float(run_sqlite(sqlite3_bin, db_obuf_raw, ext_path, "SELECT avg(length(payload)) FROM events;"))
-        avg_bytes_obuf_f0 = float(run_sqlite(sqlite3_bin, db_obuf_f0, ext_path, "SELECT avg(length(payload)) FROM events;"))
-        avg_bytes_json = float(run_sqlite(sqlite3_bin, db_json, ext_path, "SELECT avg(length(payload)) FROM events;"))
-        avg_bytes_jsonb = float(run_sqlite(sqlite3_bin, db_jsonb, ext_path, "SELECT avg(length(payload)) FROM events;"))
+        avg_bytes_obuf_raw = float(
+            run_sqlite(sqlite3_bin, db_obuf_raw, ext_path, "SELECT avg(length(payload)) FROM events;")
+        )
+        avg_bytes_obuf_f0 = float(
+            run_sqlite(sqlite3_bin, db_obuf_f0, ext_path, "SELECT avg(length(payload)) FROM events;")
+        )
+        avg_bytes_json = float(
+            run_sqlite(sqlite3_bin, db_json, ext_path, "SELECT avg(length(payload)) FROM events;")
+        )
+        avg_bytes_jsonb = float(
+            run_sqlite(sqlite3_bin, db_jsonb, ext_path, "SELECT avg(length(payload)) FROM events;")
+        )
 
-        print(f"Benchmarking full-table nested extraction ({RUNS} runs, median)...")
-        t_obuf_num, c1 = bench_query(
+        print(f"Benchmarking WHERE filter ({RUNS} runs, median)...")
+        t_obuf_num, _, c1 = bench_query(
             sqlite3_bin,
             db_obuf_raw,
             ext_path,
             "SELECT count(*) FROM events WHERE omnibuf_get_text(payload, '9.3') = 'FRA';",
             RUNS,
         )
-        t_obuf_var, c2 = bench_query(
+        t_obuf_var, _, c2 = bench_query(
             sqlite3_bin,
             db_obuf_raw,
             ext_path,
             "SELECT count(*) FROM events WHERE omnibuf_get_text(payload, 9, 3) = 'FRA';",
             RUNS,
         )
-        t_obuf_f0, c3 = bench_query(
+        t_obuf_f0, _, c3 = bench_query(
             sqlite3_bin,
             db_obuf_f0,
             ext_path,
             "SELECT count(*) FROM events WHERE omnibuf_get_text(payload, 'location.city') = 'FRA';",
             RUNS,
         )
-        t_json, c4 = bench_query(
-            sqlite3_bin,
-            db_json,
-            ext_path,
-            "SELECT count(*) FROM events WHERE json_extract(payload, '$.location.city') = 'FRA';",
-            RUNS,
-        )
-        t_jsonb, c5 = bench_query(
+        t_jsonb, _, c4 = bench_query(
             sqlite3_bin,
             db_jsonb,
             ext_path,
             "SELECT count(*) FROM events WHERE jsonb_extract(payload, '$.location.city') = 'FRA';",
+            RUNS,
+        )
+        t_json, _, c5 = bench_query(
+            sqlite3_bin,
+            db_json,
+            ext_path,
+            "SELECT count(*) FROM events WHERE json_extract(payload, '$.location.city') = 'FRA';",
             RUNS,
         )
 
@@ -208,10 +315,85 @@ def main() -> None:
             f"Count mismatch: {c1}, {c2}, {c3}, {c4}, {c5} (expected {expected})"
         )
 
+        print(f"Benchmarking GROUP BY city ({RUNS} runs, median)...")
+        g_obuf_num, _, g1 = bench_query(
+            sqlite3_bin,
+            db_obuf_raw,
+            ext_path,
+            "SELECT omnibuf_get_text(payload, '9.3') AS city, count(*) FROM events GROUP BY 1 ORDER BY 1;",
+            RUNS,
+        )
+        g_obuf_f0, _, g2 = bench_query(
+            sqlite3_bin,
+            db_obuf_f0,
+            ext_path,
+            "SELECT omnibuf_get_text(payload, 'location.city') AS city, count(*) FROM events GROUP BY 1 ORDER BY 1;",
+            RUNS,
+        )
+        g_jsonb, _, g3 = bench_query(
+            sqlite3_bin,
+            db_jsonb,
+            ext_path,
+            "SELECT jsonb_extract(payload, '$.location.city') AS city, count(*) FROM events GROUP BY 1 ORDER BY 1;",
+            RUNS,
+        )
+        g_json, _, g4 = bench_query(
+            sqlite3_bin,
+            db_json,
+            ext_path,
+            "SELECT json_extract(payload, '$.location.city') AS city, count(*) FROM events GROUP BY 1 ORDER BY 1;",
+            RUNS,
+        )
+        assert g1 == g2 == g3 == g4, f"GROUP BY mismatch:\n{g1}\nvs\n{g4}"
+
+        print(f"Benchmarking expression index scan ({RUNS} runs, median)...")
+        run_sqlite(
+            sqlite3_bin,
+            db_obuf_raw,
+            ext_path,
+            "CREATE INDEX idx_city ON events(omnibuf_get_text(payload, '9.3')); ANALYZE;",
+        )
+        run_sqlite(
+            sqlite3_bin,
+            db_jsonb,
+            ext_path,
+            "CREATE INDEX idx_city ON events(jsonb_extract(payload, '$.location.city')); ANALYZE;",
+        )
+        run_sqlite(
+            sqlite3_bin,
+            db_json,
+            ext_path,
+            "CREATE INDEX idx_city ON events(json_extract(payload, '$.location.city')); ANALYZE;",
+        )
+
+        i_obuf, _, ic1 = bench_query(
+            sqlite3_bin,
+            db_obuf_raw,
+            ext_path,
+            "SELECT count(*) FROM events WHERE omnibuf_get_text(payload, '9.3') = 'FRA';",
+            RUNS,
+        )
+        i_jsonb, _, ic2 = bench_query(
+            sqlite3_bin,
+            db_jsonb,
+            ext_path,
+            "SELECT count(*) FROM events WHERE jsonb_extract(payload, '$.location.city') = 'FRA';",
+            RUNS,
+        )
+        i_json, _, ic3 = bench_query(
+            sqlite3_bin,
+            db_json,
+            ext_path,
+            "SELECT count(*) FROM events WHERE json_extract(payload, '$.location.city') = 'FRA';",
+            RUNS,
+        )
+        assert ic1 == expected and ic2 == expected and ic3 == expected
+
         results = {
             "meta": {
                 "rows": ROWS,
                 "runs": RUNS,
+                "payload": "11-field PeerUpdate",
                 "sqlite_version": sqlite_ver,
                 "platform": f"{platform.system().lower()}-{platform.machine().lower()}",
                 "extension_bytes": os.path.getsize(ext_path),
@@ -223,11 +405,18 @@ def main() -> None:
                 "sqlite_jsonb": {"db_bytes": size_jsonb, "avg_payload_bytes": round(avg_bytes_jsonb, 2)},
             },
             "queries_median_ms": {
-                "omnibuf_get_text_dot_path": round(t_obuf_num, 2),
-                "omnibuf_get_text_variadic_int": round(t_obuf_var, 2),
-                "omnibuf_get_text_field0_name": round(t_obuf_f0, 2),
-                "sqlite_json_extract": round(t_json, 2),
-                "sqlite_jsonb_extract": round(t_jsonb, 2),
+                "where_omnibuf_dot_path": round(t_obuf_num, 2),
+                "where_omnibuf_variadic_int": round(t_obuf_var, 2),
+                "where_omnibuf_field0_named": round(t_obuf_f0, 2),
+                "where_sqlite_jsonb_extract": round(t_jsonb, 2),
+                "where_sqlite_json_extract": round(t_json, 2),
+                "group_by_omnibuf_dot_path": round(g_obuf_num, 2),
+                "group_by_omnibuf_field0_named": round(g_obuf_f0, 2),
+                "group_by_sqlite_jsonb_extract": round(g_jsonb, 2),
+                "group_by_sqlite_json_extract": round(g_json, 2),
+                "index_omnibuf_dot_path": round(i_obuf, 2),
+                "index_sqlite_jsonb_extract": round(i_jsonb, 2),
+                "index_sqlite_json_extract": round(i_json, 2),
             },
         }
 

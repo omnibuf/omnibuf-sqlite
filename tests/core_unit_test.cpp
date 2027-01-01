@@ -290,6 +290,169 @@ void test_hostile_and_corrupt_packets() {
   CHECK(!extract_schema_meta(bad_f0).ok());
 }
 
+void test_fast_walker_and_field0_cache() {
+  // 1. High field numbers (4-byte tag 50000 and 9-byte tag 500000000), trailing 1-byte bool,
+  //    duplicate scalar last-write-wins, and empty string at end of message.
+  omnibuf::Encoder enc;
+  enc.write_uint(1, 10);
+  enc.write_uint(1, 20);  // last write wins
+  enc.write_string(50000, "mid");
+  enc.write_uint(500000000, 123456789ULL);
+  enc.write_string(2, "");
+  enc.write_bool(3, true);  // 1-byte tag at very end (p == end)
+  auto pkt = std::move(enc).finish();
+
+  {
+    const uint32_t id1 = 1;
+    auto r = fast::fast_locate_numeric_leaf<false>(pkt.data(), pkt.size(), 0, &id1, 1);
+    CHECK(r.status() == FastLocateStatus::Found && r.wire_type() == omnibuf::WireUint);
+    CHECK(fast::decode_varint_exact(r.ptr, r.len()) == 20);
+  }
+  {
+    const uint32_t id = 50000;
+    auto r = fast::fast_locate_numeric_leaf<false>(pkt.data(), pkt.size(), 0, &id, 1);
+    CHECK(r.status() == FastLocateStatus::Found && r.wire_type() == omnibuf::WireString);
+    CHECK(std::string_view(reinterpret_cast<const char*>(r.ptr), r.len()) == "mid");
+  }
+  {
+    const uint32_t id = 500000000;
+    auto r = fast::fast_locate_numeric_leaf<false>(pkt.data(), pkt.size(), 0, &id, 1);
+    CHECK(r.status() == FastLocateStatus::Found && r.wire_type() == omnibuf::WireUint);
+    CHECK(fast::decode_varint_exact(r.ptr, r.len()) == 123456789ULL);
+  }
+  {
+    const uint32_t id = 2;
+    auto r = fast::fast_locate_numeric_leaf<false>(pkt.data(), pkt.size(), 0, &id, 1);
+    CHECK(r.status() == FastLocateStatus::Found && r.wire_type() == omnibuf::WireString &&
+          r.len() == 0);
+  }
+  {
+    const uint32_t id = 3;
+    auto r = fast::fast_locate_numeric_leaf<false>(pkt.data(), pkt.size(), 0, &id, 1);
+    CHECK(r.status() == FastLocateStatus::Found && r.wire_type() == omnibuf::WireBoolTrue);
+  }
+
+  // 2. Split submessage triggers NeedSlowPath so caller merges both segments.
+  std::vector<uint8_t> split_pkt;
+  {
+    omnibuf::Encoder s1;
+    s1.write_string(1, "eu");
+    auto b1 = std::move(s1).finish();
+    omnibuf::append_tag(split_pkt, 9, omnibuf::WireSubMsg);
+    omnibuf::append_varint(split_pkt, b1.size());
+    split_pkt.insert(split_pkt.end(), b1.begin(), b1.end());
+
+    omnibuf::Encoder s2;
+    s2.write_string(3, "FRA");
+    auto b2 = std::move(s2).finish();
+    omnibuf::append_tag(split_pkt, 9, omnibuf::WireSubMsg);
+    omnibuf::append_varint(split_pkt, b2.size());
+    split_pkt.insert(split_pkt.end(), b2.begin(), b2.end());
+  }
+  {
+    const uint32_t ids[2] = {9, 3};
+    auto r = fast::fast_locate_numeric_leaf<false>(split_pkt.data(), split_pkt.size(), 0, ids, 2);
+    CHECK(r.status() == FastLocateStatus::NeedSlowPath);
+    auto slow = get_text_path(split_pkt, parse_path("9.3"));
+    CHECK(slow.ok() && slow.value().has_value() && *slow.value() == "FRA");
+  }
+  {
+    const uint32_t id = 9;
+    auto r = fast::fast_locate_numeric_leaf<false, true>(split_pkt.data(), split_pkt.size(), 0, &id, 1);
+    CHECK(r.status() == FastLocateStatus::NeedSlowPath);
+    auto sub = get_submsg_path(split_pkt, parse_path("9"));
+    CHECK(sub.ok() && sub.value().has_value());
+    CHECK(*get_text_path(*sub.value(), parse_path("1")).value() == "eu");
+    CHECK(*get_text_path(*sub.value(), parse_path("3")).value() == "FRA");
+  }
+
+  // 3. CachedPath Field #0 MRU cache across 5 rotating schemas (exceeding 4 slots).
+  CachedPath cp;
+  CHECK(append_path_string("location.city", cp.steps).ok());
+  cp.finalize(2);
+  CHECK(!cp.all_numeric && cp.depth == 2);
+
+  std::vector<std::vector<uint8_t>> pkts;
+  const std::array<std::string, 5> cities{"FRA", "IAD", "SJC", "NRT", "SIN"};
+  for (size_t k = 0; k < 5; ++k) {
+    omnibuf::SchemaMeta m;
+    const uint32_t loc_f = static_cast<uint32_t>(k + 2);
+    const uint32_t city_f = static_cast<uint32_t>(k + 1);
+    m.fields[loc_f] = "location";
+    auto cm = std::make_shared<omnibuf::SchemaMeta>();
+    cm->fields[city_f] = "city";
+    m.children[loc_f] = cm;
+    auto p = omnibuf::encode_field0_schema_meta(m);
+    omnibuf::Encoder sub;
+    sub.write_string(city_f, cities[k]);
+    auto sb = std::move(sub).finish();
+    omnibuf::append_tag(p, loc_f, omnibuf::WireSubMsg);
+    omnibuf::append_varint(p, sb.size());
+    p.insert(p.end(), sb.begin(), sb.end());
+    pkts.push_back(std::move(p));
+  }
+  for (int round = 0; round < 3; ++round) {
+    for (size_t k = 0; k < 5; ++k) {
+      auto f0 = cp.lookup_f0(pkts[k].data(), pkts[k].size());
+      CHECK(!f0.corrupt && f0.hit_resolved);
+      auto r = fast::fast_locate_numeric_leaf<true>(
+          pkts[k].data(), pkts[k].size(), f0.f0_end, f0.ids, cp.depth);
+      CHECK(r.status() == FastLocateStatus::Found && r.wire_type() == omnibuf::WireString);
+      CHECK(std::string_view(reinterpret_cast<const char*>(r.ptr), r.len()) == cities[k]);
+    }
+  }
+
+  // 4. Second Field #0 later in packet overrides leading Field #0: RejectField0 MUST trigger NeedSlowPath!
+  {
+    omnibuf::SchemaMeta m1;
+    m1.fields[1] = "city";
+    auto p = omnibuf::encode_field0_schema_meta(m1);
+    omnibuf::append_tag(p, 1, omnibuf::WireString);
+    omnibuf::append_varint(p, 3);
+    p.insert(p.end(), {'O', 'L', 'D'});
+    omnibuf::append_tag(p, 2, omnibuf::WireString);
+    omnibuf::append_varint(p, 3);
+    p.insert(p.end(), {'N', 'E', 'W'});
+    // Second Field #0 renames field 1 -> "legacy" and field 2 -> "city"
+    omnibuf::SchemaMeta m2;
+    m2.fields[1] = "legacy";
+    m2.fields[2] = "city";
+    omnibuf::append_field0_schema_meta(p, m2);
+
+    CachedPath cp_city;
+    CHECK(append_path_string("city", cp_city.steps).ok());
+    cp_city.finalize(2);
+    auto f0 = cp_city.lookup_f0(p.data(), p.size());
+    CHECK(!f0.corrupt && f0.hit_resolved && f0.ids[0] == 1);
+    auto r = fast::fast_locate_numeric_leaf<true>(p.data(), p.size(), f0.f0_end, f0.ids, 1);
+    CHECK(r.status() == FastLocateStatus::NeedSlowPath);
+    auto slow = get_text_path(p, cp_city.steps);
+    CHECK(slow.ok() && slow.value().has_value() && *slow.value() == "NEW");
+  }
+
+  // 5. Corrupt inputs rejected safely by fast walker (reserved prefix 0x08, truncated varint, bad F0)
+  {
+    const std::array<uint8_t, 2> bad_reserved{0x08, 0x01};
+    const uint32_t id = 1;
+    auto r = fast::fast_locate_numeric_leaf<false>(bad_reserved.data(), bad_reserved.size(), 0, &id, 1);
+    CHECK(r.status() == FastLocateStatus::Corrupt);
+  }
+  {
+    // Field 1 WireUint with truncated 4-byte varint (0x04 followed by only 1 byte)
+    const std::array<uint8_t, 3> trunc_u{0x21, 0x04, 0x00};
+    const uint32_t id = 1;
+    auto r = fast::fast_locate_numeric_leaf<false>(trunc_u.data(), trunc_u.size(), 0, &id, 1);
+    CHECK(r.status() == FastLocateStatus::Corrupt);
+  }
+  {
+    // Field 1 WireString with length 50 exceeding 4-byte buffer
+    const std::array<uint8_t, 4> trunc_s{0x35, (50u << 1) | 1u, 'a', 'b'};
+    const uint32_t id = 1;
+    auto r = fast::fast_locate_numeric_leaf<false>(trunc_s.data(), trunc_s.size(), 0, &id, 1);
+    CHECK(r.status() == FastLocateStatus::Corrupt);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -298,6 +461,7 @@ int main() {
   test_splicing_and_dedup();
   test_each_messages_arrays_maps();
   test_hostile_and_corrupt_packets();
+  test_fast_walker_and_field0_cache();
 
   if (g_failures == 0) {
     std::cout << "ALL CORE UNIT TESTS PASSED\n";
