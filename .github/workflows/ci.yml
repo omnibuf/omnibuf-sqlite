@@ -21,8 +21,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install SQLite CLI and development headers
-        run: sudo apt-get update && sudo apt-get install -y sqlite3 libsqlite3-dev xxd
+      - name: Install Clang, SQLite CLI, and development headers
+        run: sudo apt-get update && sudo apt-get install -y clang sqlite3 libsqlite3-dev xxd
 
       - name: Install tools via mise
         uses: jdx/mise-action@v5
