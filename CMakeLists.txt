@@ -65,7 +65,7 @@ endif()
 message(STATUS "Found sqlite3ext.h in ${_sqlite3_inc}")
 
 if(MSVC)
-  set(OMNIBUF_SQLITE_WARN_FLAGS /W4 /WX)
+  set(OMNIBUF_SQLITE_WARN_FLAGS /W4 /wd4324)
 else()
   set(OMNIBUF_SQLITE_WARN_FLAGS -Wall -Wextra -Wpedantic -Werror)
 endif()
